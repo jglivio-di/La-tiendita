@@ -2,6 +2,7 @@ package com.thehub.reader
 
 import android.content.Context
 import android.content.Intent
+import android.graphics.Bitmap
 import android.net.Uri
 import android.os.Bundle
 import android.util.Log
@@ -19,12 +20,13 @@ import androidx.lifecycle.viewmodel.viewModelFactory
 import com.thehub.reader.source.CbzComicPageSource
 import com.thehub.reader.source.DemoSampleComicSource
 import com.thehub.reader.ui.ComicReaderScreen
+import com.thehub.reader.viewmodel.ReaderViewModel
 import com.thehub.reader.vision.ComicObjectDetector
 import com.thehub.reader.vision.HeuristicComicObjectDetector
 import com.thehub.reader.vision.LocalPageVisionAnalyzer
 import com.thehub.reader.vision.MlKitBubbleOcrEngine
 import com.thehub.reader.vision.TfliteComicObjectDetector
-import com.thehub.reader.viewmodel.ReaderViewModel
+import java.io.Closeable
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
@@ -126,8 +128,8 @@ private fun buildDetector(appContext: Context): ComicObjectDetector {
         Log.w(LOG_TAG, "Sin modelo TFLite ($BUBBLE_MODEL_ASSET): se usará respaldo heurístico para globos.")
     }
 
-    // Mientras no estén ambos modelos especializados (por ejemplo ahora que falta panel_detector.tflite),
-    // agregamos el detector heurístico como respaldo para cubrir lo que falte.
+    // Mientras no estén ambos modelos especializados, agregamos el detector heurístico
+    // como respaldo para cubrir lo que falte.
     if (activeDetectors.size < 2) {
         activeDetectors += HeuristicComicObjectDetector()
     }
@@ -147,8 +149,6 @@ private fun loadTfliteDetectorIfAvailable(
     if (!appContext.hasAsset(assetName)) return null
 
     return try {
-        // Si tu `TfliteComicObjectDetector.fromAsset` acepta `labels`, pasáselo;
-        // si toma solo `(appContext, assetName)`, dejá la segunda línea y borrá la primera.
         TfliteComicObjectDetector.fromAsset(appContext, assetName, labels)
     } catch (_: NoSuchMethodError) {
         try {
@@ -174,19 +174,24 @@ private fun Context.hasAsset(fileName: String): Boolean {
 
 private class CompositeComicObjectDetector(
     private val detectors: List<ComicObjectDetector>
-) : ComicObjectDetector {
+) : ComicObjectDetector, Closeable {
 
-    override suspend fun detect(bitmap: android.graphics.Bitmap) =
+    override suspend fun detectObjects(bitmap: Bitmap) =
         coroutineScope {
             detectors
-                .map { detector -> async { detector.detect(bitmap) } }
+                .map { detector -> async { detector.detectObjects(bitmap) } }
                 .awaitAll()
                 .flatten()
         }
 
     override fun close() {
-        detectors.forEach {
-            runCatching { it.close() }
+        detectors.forEach { detector ->
+            runCatching {
+                when (detector) {
+                    is Closeable -> detector.close()
+                    is AutoCloseable -> detector.close()
+                }
+            }
         }
     }
 }
