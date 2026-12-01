@@ -24,10 +24,11 @@ import kotlin.math.roundToInt
 
 /**
  * Detector de viñetas y globos con un modelo .tflite estilo Ultralytics YOLOv8 / YOLO11
- * exportado SIN NMS integrada (yolo export format=tflite imgsz=640).
+ * exportado SIN NMS integrada (soporta entrada NHWC [1, H, W, 3] y NCHW [1, 3, H, W]).
  *
  * Contrato esperado (se valida al construir y falla con un mensaje claro si no coincide):
- *  - Entrada  : [1, H, W, 3], FLOAT32 (RGB 0..1) o UINT8 (RGB 0..255). Letterbox gris 114.
+ *  - Entrada  : [1, H, W, 3] (NHWC) o [1, 3, H, W] (NCHW), FLOAT32 (RGB 0..1) o UINT8 (RGB 0..255).
+ *               Letterbox gris 114.
  *  - Salida   : UN tensor FLOAT32 de rango 3: [1, 4 + C, N] (channels-first) o [1, N, 4 + C].
  *  - Por caja : cx, cy, w, h, score_clase_0 .. score_clase_{C-1}  (sin objectness).
  *               Las coordenadas pueden venir normalizadas (0..1) o en píxeles de entrada.
@@ -54,6 +55,7 @@ class TfliteComicObjectDetector(
         val inputW: Int,
         val inputH: Int,
         val inputType: DataType,
+        val inputChannelsFirst: Boolean,
         val channelsFirst: Boolean,
         val numClasses: Int,
         val numCandidates: Int,
@@ -65,6 +67,7 @@ class TfliteComicObjectDetector(
     private val inputW: Int
     private val inputH: Int
     private val inputType: DataType
+    private val inputChannelsFirst: Boolean
     private val channelsFirst: Boolean
     private val numClasses: Int
     private val numCandidates: Int
@@ -86,6 +89,7 @@ class TfliteComicObjectDetector(
         inputW = info.inputW
         inputH = info.inputH
         inputType = info.inputType
+        inputChannelsFirst = info.inputChannelsFirst
         channelsFirst = info.channelsFirst
         numClasses = info.numClasses
         numCandidates = info.numCandidates
@@ -112,8 +116,13 @@ class TfliteComicObjectDetector(
             "El modelo tiene ${itp.outputTensorCount} tensores de salida: parece un SSD con " +
                 "postproceso integrado. Este detector es solo para YOLOv8/11 (1 salida)."
         }
-        require(inShape.size == 4 && inShape[3] == 3) {
-            "Entrada no soportada ${inShape.toList()}: se espera [1, H, W, 3] (NHWC)."
+        require(inShape.size == 4 && inShape[0] == 1) {
+            "Entrada no soportada ${inShape.toList()}: se espera [1, H, W, 3] o [1, 3, H, W]."
+        }
+        val isNhwc = inShape[3] == 3
+        val isNchw = inShape[1] == 3 && !isNhwc
+        require(isNhwc || isNchw) {
+            "Entrada no soportada ${inShape.toList()}: el canal RGB (3) debe estar en eje 3 (NHWC) o eje 1 (NCHW)."
         }
         val type = inTensor.dataType()
         require(type == DataType.FLOAT32 || type == DataType.UINT8) {
@@ -141,10 +150,13 @@ class TfliteComicObjectDetector(
             "El modelo tiene $classes clases pero labels tiene ${labels.size} ($labels). " +
                 "Pasá las etiquetas en el orden del modelo."
         }
+        val h = if (isNhwc) inShape[1] else inShape[2]
+        val w = if (isNhwc) inShape[2] else inShape[3]
         return ModelInfo(
-            inputW = inShape[2],
-            inputH = inShape[1],
+            inputW = w,
+            inputH = h,
             inputType = type,
+            inputChannelsFirst = isNchw,
             channelsFirst = chFirst,
             numClasses = classes,
             numCandidates = if (chFirst) d2 else d1,
@@ -196,17 +208,41 @@ class TfliteComicObjectDetector(
         }
 
         inputBuffer.rewind()
-        if (inputType == DataType.FLOAT32) {
-            for (p in pixels) {
-                inputBuffer.putFloat(((p shr 16) and 0xFF) / 255f)
-                inputBuffer.putFloat(((p shr 8) and 0xFF) / 255f)
-                inputBuffer.putFloat((p and 0xFF) / 255f)
+        if (inputChannelsFirst) {
+            if (inputType == DataType.FLOAT32) {
+                for (p in pixels) {
+                    inputBuffer.putFloat(((p shr 16) and 0xFF) / 255f)
+                }
+                for (p in pixels) {
+                    inputBuffer.putFloat(((p shr 8) and 0xFF) / 255f)
+                }
+                for (p in pixels) {
+                    inputBuffer.putFloat((p and 0xFF) / 255f)
+                }
+            } else {
+                for (p in pixels) {
+                    inputBuffer.put(((p shr 16) and 0xFF).toByte())
+                }
+                for (p in pixels) {
+                    inputBuffer.put(((p shr 8) and 0xFF).toByte())
+                }
+                for (p in pixels) {
+                    inputBuffer.put((p and 0xFF).toByte())
+                }
             }
         } else {
-            for (p in pixels) {
-                inputBuffer.put(((p shr 16) and 0xFF).toByte())
-                inputBuffer.put(((p shr 8) and 0xFF).toByte())
-                inputBuffer.put((p and 0xFF).toByte())
+            if (inputType == DataType.FLOAT32) {
+                for (p in pixels) {
+                    inputBuffer.putFloat(((p shr 16) and 0xFF) / 255f)
+                    inputBuffer.putFloat(((p shr 8) and 0xFF) / 255f)
+                    inputBuffer.putFloat((p and 0xFF) / 255f)
+                }
+            } else {
+                for (p in pixels) {
+                    inputBuffer.put(((p shr 16) and 0xFF).toByte())
+                    inputBuffer.put(((p shr 8) and 0xFF).toByte())
+                    inputBuffer.put((p and 0xFF).toByte())
+                }
             }
         }
         inputBuffer.rewind()
