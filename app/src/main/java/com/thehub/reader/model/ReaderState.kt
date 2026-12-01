@@ -1,0 +1,106 @@
+package com.thehub.reader.model
+
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Rect
+import androidx.compose.ui.graphics.ImageBitmap
+
+enum class ReadingDirection { LTR, RTL }
+
+enum class AutoPlaySpeed(val multiplier: Float, val label: String) {
+    SLOW(0.75f, "0.75x"),
+    NORMAL(1.0f, "1.0x"),
+    FAST(1.35f, "1.35x");
+
+    fun next(): AutoPlaySpeed = when (this) {
+        SLOW -> NORMAL
+        NORMAL -> FAST
+        FAST -> SLOW
+    }
+}
+
+data class RawPoint(val x: Float, val y: Float)
+
+data class DetectedPanel(
+    val id: Int,
+    val bounds: Rect,
+    val polygon: List<RawPoint>
+)
+
+data class DetectedBubble(
+    val id: Int,
+    val bounds: Rect,
+    val polygon: List<RawPoint>,
+    val ocrText: String? = null
+)
+
+data class OrderedBubble(
+    val bubble: DetectedBubble,
+    val panelId: Int,
+    val orderInPanel: Int
+)
+
+data class OrderedPageLayout(
+    val panels: List<DetectedPanel>,
+    val bubblesByPanel: Map<Int, List<OrderedBubble>>
+)
+
+sealed interface CameraStep {
+    val index: Int
+
+    data object FullPage : CameraStep {
+        override val index: Int = 0
+    }
+
+    data class PanelFocus(
+        override val index: Int,
+        val panelId: Int,
+        val normalizedBounds: Rect,
+        val normalizedPolygon: List<RawPoint>,
+        val hasBubbles: Boolean
+    ) : CameraStep
+
+    data class BubbleZoom(
+        override val index: Int,
+        val panelId: Int,
+        val bubbleId: Int,
+        val normalizedBounds: Rect,
+        val normalizedPolygon: List<RawPoint>,
+        val ocrText: String? = null
+    ) : CameraStep
+}
+
+data class ManualCameraTransform(
+    val zoom: Float = 1f,
+    val pan: Offset = Offset.Zero
+)
+
+sealed interface ReaderMode {
+    data object Guided : ReaderMode
+    data class FreePinchPaused(val manualTransform: ManualCameraTransform) : ReaderMode
+    data class AutoPlay(
+        val speed: AutoPlaySpeed = AutoPlaySpeed.NORMAL,
+        val progress: Float = 0f,
+        val remainingMillis: Long = 0L
+    ) : ReaderMode
+}
+
+data class PageReaderUiState(
+    val comicTitle: String = "",
+    val pageIndex: Int = 0,
+    val totalPages: Int = 1,
+    val pageBitmap: ImageBitmap? = null,
+    val isLoadingPage: Boolean = false,
+    val direction: ReadingDirection = ReadingDirection.LTR,
+    val steps: List<CameraStep> = listOf(CameraStep.FullPage),
+    val currentStepIndex: Int = 0,
+    val mode: ReaderMode = ReaderMode.Guided,
+    val showHud: Boolean = false,
+    val showDebugOverlay: Boolean = false,
+    val errorMessage: String? = null
+) {
+    val currentStep: CameraStep
+        get() = steps.getOrElse(currentStepIndex) { CameraStep.FullPage }
+
+    val hasMultipleSteps: Boolean
+        get() = steps.size > 1
+}

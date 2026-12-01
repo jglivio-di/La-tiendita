@@ -1,0 +1,1 @@
+Poné acá tu modelo YOLOv8/11 exportado a tflite como: comic_detector.tflite (ver README).
