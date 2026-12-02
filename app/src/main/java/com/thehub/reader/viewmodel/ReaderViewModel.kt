@@ -110,6 +110,7 @@ class ReaderViewModel(
 
     override fun onCleared() {
         pageSource.close()
+        (visionAnalyzer as? java.io.Closeable)?.close()
         super.onCleared()
     }
 

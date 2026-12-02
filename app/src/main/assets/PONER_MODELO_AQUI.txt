@@ -1,1 +1,1 @@
-Poné acá tu modelo YOLOv8/11 exportado a tflite como: comic_detector.tflite (ver README).
+Modelos en esta carpeta: panel_detector.tflite (1 clase: panel) y bubble_detector.tflite (1 clase: bubble). Lo que falte lo cubre el detector heuristico (ver MainActivity.buildDetector).

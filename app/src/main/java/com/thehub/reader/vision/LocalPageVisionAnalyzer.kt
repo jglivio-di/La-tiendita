@@ -9,6 +9,7 @@ import com.thehub.reader.model.DetectedBubble
 import com.thehub.reader.model.DetectedPanel
 import com.thehub.reader.model.RawPoint
 import com.thehub.reader.viewmodel.PageVisionAnalyzer
+import java.io.Closeable
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
@@ -32,12 +33,21 @@ interface BubbleOcrEngine {
     suspend fun recognizeText(croppedBubble: Bitmap): String?
 }
 
+private const val OCR_PAD = 0.04f
+
 class LocalPageVisionAnalyzer(
     private val detector: ComicObjectDetector,
     private val ocrEngine: BubbleOcrEngine? = null,
     private val minPanelConfidence: Float = 0.45f,
-    private val minBubbleConfidence: Float = 0.40f
-) : PageVisionAnalyzer {
+    private val minBubbleConfidence: Float = 0.50f,
+    /** Con OCR activo, un globo sin texto solo se acepta si el detector está MUY seguro. */
+    private val minConfidenceWithoutText: Float = 0.75f
+) : PageVisionAnalyzer, Closeable {
+
+    override fun close() {
+        (detector as? Closeable)?.close()
+        (ocrEngine as? Closeable)?.close()
+    }
 
     override suspend fun analyzePage(
         pageIndex: Int,
@@ -70,7 +80,8 @@ class LocalPageVisionAnalyzer(
                         bitmap = androidBitmap,
                         normalizedBox = clamped
                     ),
-                    ocrText = null
+                    ocrText = null,
+                    confidence = det.confidence
                 )
             }
 
@@ -87,27 +98,39 @@ class LocalPageVisionAnalyzer(
                         async { bubble.copy(ocrText = extractBubbleText(androidBitmap, bubble.bounds)) }
                     }
                     .awaitAll()
+                    // Falsos positivos (dientes, nubes, efectos claros): sin texto y poca confianza.
+                    .filter { it.ocrText != null || it.confidence >= minConfidenceWithoutText }
             }
         }
 
         return panels to bubbles
     }
 
+    /** Ruido típico del OCR (un punto, un guion, símbolos sueltos) no cuenta como texto. */
+    private fun hasMeaningfulGlyph(text: String): Boolean = text.any { it.isLetterOrDigit() }
+
     private suspend fun extractBubbleText(
         bitmap: Bitmap,
         normalizedBox: Rect
     ): String? {
         val engine = ocrEngine ?: return null
-        val left = (normalizedBox.left * bitmap.width).toInt().coerceIn(0, bitmap.width - 1)
-        val top = (normalizedBox.top * bitmap.height).toInt().coerceIn(0, bitmap.height - 1)
-        val width = (normalizedBox.width * bitmap.width).toInt().coerceIn(1, bitmap.width - left)
-        val height = (normalizedBox.height * bitmap.height).toInt().coerceIn(1, bitmap.height - top)
+        // Margen del 4%: una caja ajustada puede cortar el borde de letras y signos.
+        val padX = normalizedBox.width * OCR_PAD
+        val padY = normalizedBox.height * OCR_PAD
+        val l = ((normalizedBox.left - padX) * bitmap.width).toInt().coerceIn(0, bitmap.width - 1)
+        val t = ((normalizedBox.top - padY) * bitmap.height).toInt().coerceIn(0, bitmap.height - 1)
+        val r = ((normalizedBox.right + padX) * bitmap.width).toInt().coerceIn(l + 1, bitmap.width)
+        val b = ((normalizedBox.bottom + padY) * bitmap.height).toInt().coerceIn(t + 1, bitmap.height)
+        val left = l
+        val top = t
+        val width = r - l
+        val height = b - t
 
         if (width < 8 || height < 8) return null
 
         val crop = Bitmap.createBitmap(bitmap, left, top, width, height)
         return try {
-            engine.recognizeText(crop)?.trim()?.takeIf { it.isNotEmpty() }
+            engine.recognizeText(crop)?.trim()?.takeIf { hasMeaningfulGlyph(it) }
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
@@ -135,79 +158,189 @@ class LocalPageVisionAnalyzer(
 
 object BubbleContourExtractor {
 
+    private const val WORK_SIDE = 96          // lado máximo del recorte de trabajo (px)
+    private const val MAX_LEAK_BORDER = 0.45f // si la región toca más del 45% del borde, es fuga al fondo
+    private const val MIN_AREA = 0.20f        // región demasiado chica = no es el globo
+
+    /**
+     * Contorno del globo por segmentación local (reemplaza el muestreo radial de afuera hacia adentro,
+     * que se pegaba a fondos claros y producía bordes dentados o desplazados):
+     *  1. Recorte del box (con 3% de margen) reducido a ~96 px.
+     *  2. Umbral relativo al blanco del propio globo (percentil 90 del centro).
+     *  3. Componente clara conectada que más cubre el centro; se rellenan los huecos (texto).
+     *  4. Polígono radial desde el centroide, con mediana para quitar colas finas.
+     * Si la región es dudosa (muy chica o se fuga al fondo) devuelve la elipse del box.
+     */
     fun extractOrganicContour(
         bitmap: Bitmap,
         normalizedBox: Rect,
-        rayCount: Int = 24
+        rayCount: Int = 32
     ): List<RawPoint> {
-        val boxLeft = (normalizedBox.left * bitmap.width).toInt().coerceIn(0, bitmap.width - 1)
-        val boxTop = (normalizedBox.top * bitmap.height).toInt().coerceIn(0, bitmap.height - 1)
-        val boxRight = (normalizedBox.right * bitmap.width).toInt().coerceIn(boxLeft + 1, bitmap.width)
-        val boxBottom = (normalizedBox.bottom * bitmap.height).toInt().coerceIn(boxTop + 1, bitmap.height)
+        val fallback = normalizedBox.toFallbackEllipse(rayCount)
+        val bw = bitmap.width
+        val bh = bitmap.height
 
-        val w = boxRight - boxLeft
-        val h = boxBottom - boxTop
-        if (w < 12 || h < 12) return normalizedBox.toFallbackEllipse(rayCount)
+        val boxW = (normalizedBox.right - normalizedBox.left) * bw
+        val boxH = (normalizedBox.bottom - normalizedBox.top) * bh
+        val pad = (0.03f * max(boxW, boxH)).toInt()
+        val left = ((normalizedBox.left * bw).toInt() - pad).coerceIn(0, bw - 1)
+        val top = ((normalizedBox.top * bh).toInt() - pad).coerceIn(0, bh - 1)
+        val right = ((normalizedBox.right * bw).toInt() + pad).coerceIn(left + 1, bw)
+        val bottom = ((normalizedBox.bottom * bh).toInt() + pad).coerceIn(top + 1, bh)
+        val cw = right - left
+        val ch = bottom - top
+        if (cw < 12 || ch < 12) return fallback
 
-        val cx = boxLeft + w / 2f
-        val cy = boxTop + h / 2f
-        val rx = w / 2f
-        val ry = h / 2f
+        val k = kotlin.math.min(1f, WORK_SIDE.toFloat() / max(cw, ch).toFloat())
+        val sw = max(8, (cw * k).toInt())
+        val sh = max(8, (ch * k).toInt())
+        val n = sw * sh
 
-        val interiorLuma = sampleCenterLuma(bitmap, cx.toInt(), cy.toInt(), rx, ry)
-        val points = mutableListOf<RawPoint>()
+        val px = IntArray(n)
+        val crop = Bitmap.createBitmap(bitmap, left, top, cw, ch)
+        val small = Bitmap.createScaledBitmap(crop, sw, sh, true)
+        small.getPixels(px, 0, sw, 0, 0, sw, sh)
+        if (small !== crop) small.recycle()
+        if (crop !== bitmap) crop.recycle()
 
+        val g = FloatArray(n) { pixelLuma(px[it]) }
+
+        // Umbral relativo al blanco del globo (percentil 90 del 60% central)
+        val cx0 = (sw * 0.2f).toInt(); val cx1 = (sw * 0.8f).toInt()
+        val cy0 = (sh * 0.2f).toInt(); val cy1 = (sh * 0.8f).toInt()
+        val center = ArrayList<Float>((cx1 - cx0) * (cy1 - cy0))
+        for (y in cy0 until cy1) for (x in cx0 until cx1) center.add(g[y * sw + x])
+        if (center.isEmpty()) return fallback
+        center.sort()
+        val ref = center[(center.size * 0.9f).toInt().coerceAtMost(center.size - 1)]
+        val threshold = max(120f, ref - 45f)
+        val bright = BooleanArray(n) { g[it] >= threshold }
+
+        // Componentes conectadas (4-vecinos); gana la que más cubre el 50% central
+        val label = IntArray(n)
+        val queue = IntArray(n)
+        val sx0 = (sw * 0.25f).toInt(); val sx1 = (sw * 0.75f).toInt()
+        val sy0 = (sh * 0.25f).toInt(); val sy1 = (sh * 0.75f).toInt()
+        var bestLabel = 0
+        var bestSeeds = 0
+        var nextLabel = 0
+        for (start in 0 until n) {
+            if (!bright[start] || label[start] != 0) continue
+            nextLabel++
+            var head = 0
+            var tail = 0
+            queue[tail++] = start
+            label[start] = nextLabel
+            var seeds = 0
+            while (head < tail) {
+                val p = queue[head++]
+                val x = p % sw
+                val y = p / sw
+                if (x in sx0 until sx1 && y in sy0 until sy1) seeds++
+                if (x > 0 && bright[p - 1] && label[p - 1] == 0) { label[p - 1] = nextLabel; queue[tail++] = p - 1 }
+                if (x < sw - 1 && bright[p + 1] && label[p + 1] == 0) { label[p + 1] = nextLabel; queue[tail++] = p + 1 }
+                if (y > 0 && bright[p - sw] && label[p - sw] == 0) { label[p - sw] = nextLabel; queue[tail++] = p - sw }
+                if (y < sh - 1 && bright[p + sw] && label[p + sw] == 0) { label[p + sw] = nextLabel; queue[tail++] = p + sw }
+            }
+            if (seeds > bestSeeds) {
+                bestSeeds = seeds
+                bestLabel = nextLabel
+            }
+        }
+        if (bestLabel == 0) return fallback
+
+        // Rellenar huecos (texto, ornamentos): lo no alcanzable desde el borde sin cruzar la región
+        val outside = BooleanArray(n)
+        var head = 0
+        var tail = 0
+        fun seedOutside(p: Int) {
+            if (label[p] != bestLabel && !outside[p]) {
+                outside[p] = true
+                queue[tail++] = p
+            }
+        }
+        for (x in 0 until sw) { seedOutside(x); seedOutside((sh - 1) * sw + x) }
+        for (y in 0 until sh) { seedOutside(y * sw); seedOutside(y * sw + sw - 1) }
+        while (head < tail) {
+            val p = queue[head++]
+            val x = p % sw
+            val y = p / sw
+            if (x > 0) seedOutside(p - 1)
+            if (x < sw - 1) seedOutside(p + 1)
+            if (y > 0) seedOutside(p - sw)
+            if (y < sh - 1) seedOutside(p + sw)
+        }
+
+        var area = 0
+        var sumX = 0f
+        var sumY = 0f
+        for (i in 0 until n) {
+            if (!outside[i]) {
+                area++
+                sumX += (i % sw)
+                sumY += (i / sw)
+            }
+        }
+        if (area < MIN_AREA * n) return fallback
+
+        var borderFilled = 0
+        for (x in 0 until sw) {
+            if (!outside[x]) borderFilled++
+            if (!outside[(sh - 1) * sw + x]) borderFilled++
+        }
+        for (y in 0 until sh) {
+            if (!outside[y * sw]) borderFilled++
+            if (!outside[y * sw + sw - 1]) borderFilled++
+        }
+        if (borderFilled > MAX_LEAK_BORDER * (2 * (sw + sh))) return fallback
+
+        val cx = sumX / area
+        val cy = sumY / area
+
+        // Polígono radial: hasta dónde llega la región en cada ángulo (tolera 2 px de hueco)
+        val radii = FloatArray(rayCount)
         for (i in 0 until rayCount) {
-            val angle = (2.0 * PI * i) / rayCount
+            val angle = 2.0 * PI * i / rayCount
             val cosA = cos(angle).toFloat()
             val sinA = sin(angle).toFloat()
-
-            var hitT = 0.92f
-            val steps = 16
-            for (s in steps downTo 4) {
-                val t = s.toFloat() / steps.toFloat()
-                val px = (cx + cosA * rx * t).toInt().coerceIn(boxLeft, boxRight - 1)
-                val py = (cy + sinA * ry * t).toInt().coerceIn(boxTop, boxBottom - 1)
-                val luma = pixelLuma(bitmap.getPixel(px, py))
-
-                val isBorderStroke = luma < 75f && interiorLuma > 165f
-                val isInsideBubble = kotlin.math.abs(luma - interiorLuma) < 42f
-
-                if (isBorderStroke || isInsideBubble) {
-                    hitT = (t + 0.04f).coerceAtMost(1.0f)
-                    break
+            var d = 0f
+            var gap = 0
+            var best = 0f
+            while (true) {
+                d += 0.5f
+                val x = (cx + cosA * d).toInt()
+                val y = (cy + sinA * d).toInt()
+                if (x < 0 || y < 0 || x >= sw || y >= sh) break
+                if (!outside[y * sw + x]) {
+                    best = d
+                    gap = 0
+                } else {
+                    gap++
+                    if (gap > 4) break
                 }
             }
-
-            val normX = ((cx + cosA * rx * hitT) / bitmap.width.toFloat()).coerceIn(0f, 1f)
-            val normY = ((cy + sinA * ry * hitT) / bitmap.height.toFloat()).coerceIn(0f, 1f)
-            points.add(RawPoint(normX, normY))
+            radii[i] = best
         }
 
-        return smoothPolygon(points)
-    }
-
-    private fun sampleCenterLuma(
-        bitmap: Bitmap,
-        cx: Int,
-        cy: Int,
-        rx: Float,
-        ry: Float
-    ): Float {
-        var sum = 0f
-        var count = 0
-        val dx = (rx * 0.25f).toInt().coerceAtLeast(1)
-        val dy = (ry * 0.25f).toInt().coerceAtLeast(1)
-
-        for (ox in -dx..dx step max(1, dx)) {
-            for (oy in -dy..dy step max(1, dy)) {
-                val px = (cx + ox).coerceIn(0, bitmap.width - 1)
-                val py = (cy + oy).coerceIn(0, bitmap.height - 1)
-                sum += pixelLuma(bitmap.getPixel(px, py))
-                count++
-            }
+        // Mediana de 5 (quita colas finas) + suavizado
+        val med = FloatArray(rayCount) { i ->
+            val w = FloatArray(5) { j -> radii[(i + j - 2 + rayCount) % rayCount] }
+            w.sort()
+            w[2]
         }
-        return if (count > 0) sum / count else 230f
+        val smooth = FloatArray(rayCount) { i ->
+            (med[(i - 1 + rayCount) % rayCount] + 2f * med[i] + med[(i + 1) % rayCount]) / 4f
+        }
+
+        return (0 until rayCount).map { i ->
+            val angle = 2.0 * PI * i / rayCount
+            val sxp = cx + cos(angle).toFloat() * smooth[i]
+            val syp = cy + sin(angle).toFloat() * smooth[i]
+            RawPoint(
+                x = ((left + sxp / k) / bw).coerceIn(0f, 1f),
+                y = ((top + syp / k) / bh).coerceIn(0f, 1f)
+            )
+        }
     }
 
     private fun pixelLuma(color: Int): Float {
@@ -217,24 +350,11 @@ object BubbleContourExtractor {
         return 0.299f * r + 0.587f * g + 0.114f * b
     }
 
-    private fun smoothPolygon(points: List<RawPoint>): List<RawPoint> {
-        if (points.size < 5) return points
-        return points.indices.map { i ->
-            val prev = points[(i - 1 + points.size) % points.size]
-            val curr = points[i]
-            val next = points[(i + 1) % points.size]
-            RawPoint(
-                x = prev.x * 0.2f + curr.x * 0.6f + next.x * 0.2f,
-                y = prev.y * 0.2f + curr.y * 0.6f + next.y * 0.2f
-            )
-        }
-    }
-
     private fun Rect.toFallbackEllipse(segments: Int): List<RawPoint> {
         val cx = center.x
         val cy = center.y
-        val rx = width / 2f
-        val ry = height / 2f
+        val rx = width / 2f * 0.92f
+        val ry = height / 2f * 0.92f
         return (0 until segments).map { i ->
             val angle = (2.0 * PI * i) / segments
             RawPoint(

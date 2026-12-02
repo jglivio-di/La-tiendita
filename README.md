@@ -21,6 +21,6 @@ Proyecto Android Studio completo listo para abrir, compilar y probar en disposit
 3. Esperá la sincronización de Gradle y ejecutá **Run (`app`)** en tu teléfono Android.
 
 ## Siguiente paso para producción
-Poné un modelo YOLOv8/YOLO11 exportado a TFLite (`yolo export model=best.pt format=tflite imgsz=640`, float32) en `app/src/main/assets/comic_detector.tflite`. `TfliteComicObjectDetector` lo carga solo; si falta o no cumple el contrato, la app vuelve al detector heurístico y lo avisa en logcat (tags `TheHub` y `TfliteDetector`, que también imprime las shapes reales del modelo).
+Poné los modelos YOLOv8/YOLO11 exportados a TFLite (float32 o float16, `imgsz=640`, sin NMS) en `app/src/main/assets/`: `panel_detector.tflite` (clase `panel`) y `bubble_detector.tflite` (clase `bubble`). `MainActivity.buildDetector` los carga solos; lo que falte lo cubre el detector heurístico solo para esa etiqueta, y logcat (tags `TheHub` y `TfliteDetector`) dice qué quedó activo. Entrada admitida `[1,H,W,3]` o `[1,3,H,W]`; salida `[1,4+C,N]` o `[1,N,4+C]`. Revisá la licencia de los modelos antes de distribuir.
 
 Contrato: entrada `[1,H,W,3]`; una salida `[1,4+C,N]` o `[1,N,4+C]`; clases en el orden de `labels` (por defecto `panel`, `bubble`). Revisá la licencia del modelo antes de distribuirlo.

@@ -137,7 +137,8 @@ fun computeCenteredCameraTransform(
         y = deltaToCenter.y * safeZoom
     )
 
-    return safeZoom to pan
+    // Sin esto, un globo cerca del borde deja bandas negras fuera de la página.
+    return safeZoom to clampCameraOffset(pan, safeZoom, containerSize, imageRect, anchor = null)
 }
 
 @Composable
@@ -481,7 +482,7 @@ private fun clampCameraOffset(
     scale: Float,
     container: Size,
     image: Rect,
-    anchor: Offset
+    anchor: Offset?
 ): Offset {
     if (container.width <= 0f || container.height <= 0f || image.isEmpty) return offset
 
@@ -490,16 +491,18 @@ private fun clampCameraOffset(
         imgEnd: Float,
         c: Float,
         viewport: Float,
-        anchorValue: Float
+        anchorValue: Float?
     ): ClosedFloatingPointRange<Float> {
         val start = c + (imgStart - c) * scale
         val end = c + (imgEnd - c) * scale
         val a = -start
         val b = viewport - end
-        return minOf(a, b, anchorValue)..maxOf(a, b, anchorValue)
+        val lo = if (anchorValue != null) minOf(a, b, anchorValue) else minOf(a, b)
+        val hi = if (anchorValue != null) maxOf(a, b, anchorValue) else maxOf(a, b)
+        return lo..hi
     }
 
-    val rx = axisRange(image.left, image.right, container.width / 2f, container.width, anchor.x)
-    val ry = axisRange(image.top, image.bottom, container.height / 2f, container.height, anchor.y)
+    val rx = axisRange(image.left, image.right, container.width / 2f, container.width, anchor?.x)
+    val ry = axisRange(image.top, image.bottom, container.height / 2f, container.height, anchor?.y)
     return Offset(offset.x.coerceIn(rx), offset.y.coerceIn(ry))
 }

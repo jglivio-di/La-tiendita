@@ -2,7 +2,6 @@ package com.thehub.reader
 
 import android.content.Context
 import android.content.Intent
-import android.graphics.Bitmap
 import android.net.Uri
 import android.os.Bundle
 import android.util.Log
@@ -22,14 +21,11 @@ import com.thehub.reader.source.DemoSampleComicSource
 import com.thehub.reader.ui.ComicReaderScreen
 import com.thehub.reader.viewmodel.ReaderViewModel
 import com.thehub.reader.vision.ComicObjectDetector
+import com.thehub.reader.vision.CompositeComicObjectDetector
 import com.thehub.reader.vision.HeuristicComicObjectDetector
 import com.thehub.reader.vision.LocalPageVisionAnalyzer
 import com.thehub.reader.vision.MlKitBubbleOcrEngine
 import com.thehub.reader.vision.TfliteComicObjectDetector
-import java.io.Closeable
-import kotlinx.coroutines.async
-import kotlinx.coroutines.awaitAll
-import kotlinx.coroutines.coroutineScope
 
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -98,100 +94,49 @@ private const val BUBBLE_MODEL_ASSET = "bubble_detector.tflite"
 private const val LOG_TAG = "TheHub"
 
 /**
- * Arma el detector de objetos del cómic según qué modelos existan en assets/:
- * - Intenta cargar `panel_detector.tflite` y `bubble_detector.tflite` por separado.
- * - Si falta alguno (o falla su carga), mantiene `HeuristicComicObjectDetector()` como respaldo.
- * - Si hay más de un detector activo, los combina en paralelo con `CompositeComicObjectDetector`.
+ * Viñetas: panel_detector.tflite; globos: bubble_detector.tflite (ambos de 1 clase).
+ * Lo que falte lo cubre el detector heurístico, pero SOLO para esa etiqueta: así nunca
+ * aparecen globos duplicados o falsos del heurístico cuando ya hay modelo de globos.
  */
 private fun buildDetector(appContext: Context): ComicObjectDetector {
-    val activeDetectors = mutableListOf<ComicObjectDetector>()
+    val panelModel = loadTfliteDetectorIfAvailable(appContext, PANEL_MODEL_ASSET, "panel")
+    val bubbleModel = loadTfliteDetectorIfAvailable(appContext, BUBBLE_MODEL_ASSET, "bubble")
+    val heuristic = HeuristicComicObjectDetector()
 
-    val panelDetector = loadTfliteDetectorIfAvailable(
-        appContext = appContext,
-        assetName = PANEL_MODEL_ASSET,
-        labels = listOf("panel")
+    Log.i(
+        LOG_TAG,
+        "Detector: viñetas=${if (panelModel != null) "TFLite" else "heurístico"}, " +
+            "globos=${if (bubbleModel != null) "TFLite" else "heurístico"}"
     )
-    if (panelDetector != null) {
-        activeDetectors += panelDetector
-    } else {
-        Log.w(LOG_TAG, "Sin modelo TFLite ($PANEL_MODEL_ASSET): se usará respaldo heurístico para viñetas.")
-    }
+    if (panelModel == null && bubbleModel == null) return heuristic
 
-    val bubbleDetector = loadTfliteDetectorIfAvailable(
-        appContext = appContext,
-        assetName = BUBBLE_MODEL_ASSET,
-        labels = listOf("bubble")
+    return CompositeComicObjectDetector(
+        panelDetector = panelModel ?: heuristic,
+        bubbleDetector = bubbleModel ?: heuristic
     )
-    if (bubbleDetector != null) {
-        activeDetectors += bubbleDetector
-    } else {
-        Log.w(LOG_TAG, "Sin modelo TFLite ($BUBBLE_MODEL_ASSET): se usará respaldo heurístico para globos.")
-    }
-
-    // Mientras no estén ambos modelos especializados, agregamos el detector heurístico
-    // como respaldo para cubrir lo que falte.
-    if (activeDetectors.size < 2) {
-        activeDetectors += HeuristicComicObjectDetector()
-    }
-
-    return when (activeDetectors.size) {
-        0 -> HeuristicComicObjectDetector()
-        1 -> activeDetectors.first()
-        else -> CompositeComicObjectDetector(activeDetectors)
-    }
 }
 
 private fun loadTfliteDetectorIfAvailable(
     appContext: Context,
     assetName: String,
-    labels: List<String>
+    label: String
 ): ComicObjectDetector? {
-    if (!appContext.hasAsset(assetName)) return null
-
+    if (!appContext.hasAsset(assetName)) {
+        Log.w(LOG_TAG, "No está $assetName en assets/")
+        return null
+    }
     return try {
-        TfliteComicObjectDetector.fromAsset(appContext, assetName, labels)
-    } catch (_: NoSuchMethodError) {
-        try {
-            TfliteComicObjectDetector.fromAsset(appContext, assetName)
-        } catch (e: Exception) {
-            Log.w(LOG_TAG, "Error cargando $assetName: ${e.message}")
-            null
-        }
+        TfliteComicObjectDetector.fromAsset(appContext, assetName, labels = listOf(label))
     } catch (e: Exception) {
         Log.w(LOG_TAG, "Error cargando $assetName: ${e.message}")
         null
     }
 }
 
-private fun Context.hasAsset(fileName: String): Boolean {
-    return try {
+private fun Context.hasAsset(fileName: String): Boolean =
+    try {
         assets.open(fileName).close()
         true
-    } catch (_: Exception) {
+    } catch (e: Exception) {
         false
     }
-}
-
-private class CompositeComicObjectDetector(
-    private val detectors: List<ComicObjectDetector>
-) : ComicObjectDetector, Closeable {
-
-    override suspend fun detectObjects(bitmap: Bitmap) =
-        coroutineScope {
-            detectors
-                .map { detector -> async { detector.detectObjects(bitmap) } }
-                .awaitAll()
-                .flatten()
-        }
-
-    override fun close() {
-        detectors.forEach { detector ->
-            runCatching {
-                when (detector) {
-                    is Closeable -> detector.close()
-                    is AutoCloseable -> detector.close()
-                }
-            }
-        }
-    }
-}

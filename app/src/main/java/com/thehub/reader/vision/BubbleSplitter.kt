@@ -147,13 +147,15 @@ object BubbleSplitter {
                 id = original.id * 10 + 1,
                 bounds = rectA,
                 polygon = polyA,
-                ocrText = null
+                ocrText = null,
+                confidence = original.confidence
             ),
             DetectedBubble(
                 id = original.id * 10 + 2,
                 bounds = rectB,
                 polygon = polyB,
-                ocrText = null
+                ocrText = null,
+                confidence = original.confidence
             )
         )
     }

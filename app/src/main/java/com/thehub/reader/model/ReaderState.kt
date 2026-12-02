@@ -30,7 +30,8 @@ data class DetectedBubble(
     val id: Int,
     val bounds: Rect,
     val polygon: List<RawPoint>,
-    val ocrText: String? = null
+    val ocrText: String? = null,
+    val confidence: Float = 1f
 )
 
 data class OrderedBubble(

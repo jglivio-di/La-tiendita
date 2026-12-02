@@ -8,6 +8,10 @@ import android.graphics.Paint
 import android.graphics.RectF
 import android.util.Log
 import androidx.compose.ui.geometry.Rect
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import org.tensorflow.lite.DataType
@@ -18,6 +22,7 @@ import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.nio.MappedByteBuffer
 import java.nio.channels.FileChannel
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.roundToInt
@@ -48,7 +53,9 @@ class TfliteComicObjectDetector(
     numThreads: Int = 4,
     private val scoreThreshold: Float = 0.25f,
     private val iouThreshold: Float = 0.50f,
-    private val maxDetections: Int = 100
+    private val maxDetections: Int = 100,
+    /** Descarta recuadros casi contenidos en otro de la misma clase (duplicados anidados). */
+    private val containmentThreshold: Float = 0.85f
 ) : ComicObjectDetector, Closeable {
 
     private class ModelInfo(
@@ -101,6 +108,25 @@ class TfliteComicObjectDetector(
             .allocateDirect(inputW * inputH * 3 * bytesPerChannel)
             .order(ByteOrder.nativeOrder())
     }
+
+    // Buffers reutilizables: las llamadas están serializadas por el Mutex, así que no hace falta
+    // reservar ~10 MB por página (pixeles, bitmap del letterbox, salida del modelo).
+    private val pixels = IntArray(inputW * inputH)
+    private val floatInput = FloatArray(if (inputType == DataType.FLOAT32) inputW * inputH * 3 else 0)
+    private val byteInput = ByteArray(if (inputType == DataType.UINT8) inputW * inputH * 3 else 0)
+    private val output = Array(1) { Array(outDim1) { FloatArray(outDim2) } }
+    private val letterboxBitmap: Bitmap = Bitmap.createBitmap(inputW, inputH, Bitmap.Config.ARGB_8888)
+    private val letterboxCanvas = Canvas(letterboxBitmap)
+    private val letterboxPaint = Paint(Paint.FILTER_BITMAP_FLAG)
+
+    // Cierre seguro: close() marca el detector como cerrado y libera el modelo en cuanto
+    // termine la inferencia en curso (si la hay). Nunca se libera con una inferencia activa.
+    private val closed = AtomicBoolean(false)
+    private val released = AtomicBoolean(false)
+    private val cleanupScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+
+    /** Se decide en la primera detección: los modelos no mezclan 0..1 con píxeles. */
+    @Volatile private var coordsNormalized: Boolean? = null
 
     /** Valida el contrato del modelo y falla con un mensaje claro si no coincide. */
     private fun inspect(itp: Interpreter, labels: List<String>): ModelInfo {
@@ -167,14 +193,31 @@ class TfliteComicObjectDetector(
 
     override suspend fun detectObjects(bitmap: Bitmap): List<RawObjectDetection> =
         mutex.withLock {
+            if (closed.get()) return@withLock emptyList<RawObjectDetection>()
             val lb = fillInputBuffer(bitmap)
-            val output = Array(1) { Array(outDim1) { FloatArray(outDim2) } }
             interpreter.run(inputBuffer, output)
             decode(output[0], lb, bitmap.width, bitmap.height)
         }
 
     override fun close() {
-        interpreter.close()
+        if (!closed.compareAndSet(false, true)) return
+        if (mutex.tryLock()) {
+            try {
+                release()
+            } finally {
+                mutex.unlock()
+            }
+        } else {
+            // Hay una inferencia en curso: se libera apenas suelte el lock.
+            cleanupScope.launch { mutex.withLock { release() } }
+        }
+    }
+
+    private fun release() {
+        if (released.compareAndSet(false, true)) {
+            interpreter.close()
+            letterboxBitmap.recycle()
+        }
     }
 
     // ---------------------------------------------------------------- preprocesado
@@ -191,59 +234,59 @@ class TfliteComicObjectDetector(
         // createScaledBitmap con filtro primero: reduce de golpe una página de miles de px
         // sin tanto aliasing como un único drawBitmap bilineal.
         val scaled = Bitmap.createScaledBitmap(src, newW, newH, true)
-        val canvasBmp = Bitmap.createBitmap(inputW, inputH, Bitmap.Config.ARGB_8888)
-        val pixels = IntArray(inputW * inputH)
         try {
-            val canvas = Canvas(canvasBmp)
-            canvas.drawColor(Color.rgb(114, 114, 114))
-            canvas.drawBitmap(
+            letterboxCanvas.drawColor(Color.rgb(114, 114, 114))
+            letterboxCanvas.drawBitmap(
                 scaled, null,
                 RectF(padX, padY, padX + newW, padY + newH),
-                Paint(Paint.FILTER_BITMAP_FLAG)
+                letterboxPaint
             )
-            canvasBmp.getPixels(pixels, 0, inputW, 0, 0, inputW, inputH)
+            letterboxBitmap.getPixels(pixels, 0, inputW, 0, 0, inputW, inputH)
         } finally {
             if (scaled !== src) scaled.recycle()
-            canvasBmp.recycle()
         }
 
+        // Se arma un array plano y se vuelca al buffer de una vez (en vez de ~1,2 M de put sueltos).
+        val n = inputW * inputH
         inputBuffer.rewind()
-        if (inputChannelsFirst) {
-            if (inputType == DataType.FLOAT32) {
-                for (p in pixels) {
-                    inputBuffer.putFloat(((p shr 16) and 0xFF) / 255f)
-                }
-                for (p in pixels) {
-                    inputBuffer.putFloat(((p shr 8) and 0xFF) / 255f)
-                }
-                for (p in pixels) {
-                    inputBuffer.putFloat((p and 0xFF) / 255f)
+        if (inputType == DataType.FLOAT32) {
+            val f = floatInput
+            if (inputChannelsFirst) {
+                for (i in 0 until n) {
+                    val p = pixels[i]
+                    f[i] = ((p shr 16) and 0xFF) * INV_255
+                    f[n + i] = ((p shr 8) and 0xFF) * INV_255
+                    f[2 * n + i] = (p and 0xFF) * INV_255
                 }
             } else {
-                for (p in pixels) {
-                    inputBuffer.put(((p shr 16) and 0xFF).toByte())
-                }
-                for (p in pixels) {
-                    inputBuffer.put(((p shr 8) and 0xFF).toByte())
-                }
-                for (p in pixels) {
-                    inputBuffer.put((p and 0xFF).toByte())
+                var j = 0
+                for (i in 0 until n) {
+                    val p = pixels[i]
+                    f[j++] = ((p shr 16) and 0xFF) * INV_255
+                    f[j++] = ((p shr 8) and 0xFF) * INV_255
+                    f[j++] = (p and 0xFF) * INV_255
                 }
             }
+            inputBuffer.asFloatBuffer().put(f)
         } else {
-            if (inputType == DataType.FLOAT32) {
-                for (p in pixels) {
-                    inputBuffer.putFloat(((p shr 16) and 0xFF) / 255f)
-                    inputBuffer.putFloat(((p shr 8) and 0xFF) / 255f)
-                    inputBuffer.putFloat((p and 0xFF) / 255f)
+            val b = byteInput
+            if (inputChannelsFirst) {
+                for (i in 0 until n) {
+                    val p = pixels[i]
+                    b[i] = ((p shr 16) and 0xFF).toByte()
+                    b[n + i] = ((p shr 8) and 0xFF).toByte()
+                    b[2 * n + i] = (p and 0xFF).toByte()
                 }
             } else {
-                for (p in pixels) {
-                    inputBuffer.put(((p shr 16) and 0xFF).toByte())
-                    inputBuffer.put(((p shr 8) and 0xFF).toByte())
-                    inputBuffer.put((p and 0xFF).toByte())
+                var j = 0
+                for (i in 0 until n) {
+                    val p = pixels[i]
+                    b[j++] = ((p shr 16) and 0xFF).toByte()
+                    b[j++] = ((p shr 8) and 0xFF).toByte()
+                    b[j++] = (p and 0xFF).toByte()
                 }
             }
+            inputBuffer.put(b)
         }
         inputBuffer.rewind()
         return Letterbox(scale, padX, padY)
@@ -287,7 +330,9 @@ class TfliteComicObjectDetector(
         if (candidates.isEmpty()) return emptyList()
 
         // Algunos exports devuelven 0..1 y otros píxeles de entrada: se detecta por magnitud.
-        val normalized = candidates.all { max(max(it.cx, it.cy), max(it.w, it.h)) <= 1.5f }
+        val normalized = coordsNormalized
+            ?: candidates.all { max(max(it.cx, it.cy), max(it.w, it.h)) <= 1.5f }
+                .also { coordsNormalized = it }
         val sx = if (normalized) inputW.toFloat() else 1f
         val sy = if (normalized) inputH.toFloat() else 1f
 
@@ -318,11 +363,29 @@ class TfliteComicObjectDetector(
     private fun nms(input: List<Scored>): List<Scored> {
         val kept = ArrayList<Scored>()
         for (cand in input.sortedByDescending { it.score }) {
-            val suppressed = kept.any { it.classId == cand.classId && iou(it.box, cand.box) > iouThreshold }
+            val suppressed = kept.any {
+                it.classId == cand.classId && (iou(it.box, cand.box) > iouThreshold || nested(it.box, cand.box))
+            }
             if (!suppressed) kept.add(cand)
             if (kept.size >= maxDetections) break
         }
         return kept
+    }
+
+    /**
+     * Duplicado anidado: uno casi dentro del otro y de tamaño comparable. La condición de tamaño
+     * evita borrar una viñeta chica legítima dentro de una grande (viñeta insertada).
+     */
+    private fun nested(a: Rect, b: Rect): Boolean {
+        val w = max(0f, min(a.right, b.right) - max(a.left, b.left))
+        val h = max(0f, min(a.bottom, b.bottom) - max(a.top, b.top))
+        val inter = w * h
+        val areaA = a.width * a.height
+        val areaB = b.width * b.height
+        val small = min(areaA, areaB)
+        val large = max(areaA, areaB)
+        if (small <= 0f || large <= 0f) return false
+        return inter / small > containmentThreshold && small / large > 0.35f
     }
 
     private fun iou(a: Rect, b: Rect): Float {
@@ -335,6 +398,7 @@ class TfliteComicObjectDetector(
 
     companion object {
         private const val TAG = "TfliteDetector"
+        private const val INV_255 = 1f / 255f
 
         /**
          * Carga el modelo desde app/src/main/assets. Requiere que el .tflite NO se comprima

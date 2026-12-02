@@ -1,30 +1,42 @@
 package com.thehub.reader.vision
 
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Rect
 import com.thehub.reader.model.CameraStep
 import com.thehub.reader.model.DetectedBubble
 import com.thehub.reader.model.DetectedPanel
 import com.thehub.reader.model.OrderedBubble
 import com.thehub.reader.model.OrderedPageLayout
+import com.thehub.reader.model.RawPoint
 import com.thehub.reader.model.ReadingDirection
 import kotlin.math.max
 import kotlin.math.min
 
 object ReadingOrderSorter {
 
+    private const val GUTTER_TOLERANCE = 0.01f   // 1% de la página
+
+    /** Id reservado para la "viñeta" sintética que cubre toda la página (splash pages). */
+    const val FULL_PAGE_PANEL_ID = 0
+
     fun sortPage(
         rawPanels: List<DetectedPanel>,
         rawBubbles: List<DetectedBubble>,
         direction: ReadingDirection
     ): OrderedPageLayout {
-        // Los globos ya llegan separados desde LocalPageVisionAnalyzer.
-        val splitBubbles = rawBubbles
-        val orderedPanels = sortPanels(rawPanels, direction)
+        // Sin viñetas pero con globos (splash page): la página completa hace de viñeta,
+        // así los globos siguen teniendo su paso de zoom.
+        val panels = if (rawPanels.isEmpty() && rawBubbles.isNotEmpty()) {
+            listOf(fullPagePanel())
+        } else {
+            rawPanels
+        }
+        val orderedPanels = sortPanels(panels, direction)
 
         val bubblesByPanel = mutableMapOf<Int, MutableList<DetectedBubble>>()
         orderedPanels.forEach { panel -> bubblesByPanel[panel.id] = mutableListOf() }
 
-        for (bubble in splitBubbles) {
+        for (bubble in rawBubbles) {
             val targetPanel = findBestPanelForBubble(bubble, orderedPanels) ?: continue
             bubblesByPanel[targetPanel.id]?.add(bubble)
         }
@@ -41,6 +53,12 @@ object ReadingOrderSorter {
         )
     }
 
+    private fun fullPagePanel() = DetectedPanel(
+        id = FULL_PAGE_PANEL_ID,
+        bounds = Rect(0f, 0f, 1f, 1f),
+        polygon = listOf(RawPoint(0f, 0f), RawPoint(1f, 0f), RawPoint(1f, 1f), RawPoint(0f, 1f))
+    )
+
     fun buildCameraSteps(layout: OrderedPageLayout): List<CameraStep> {
         if (layout.panels.isEmpty()) return listOf(CameraStep.FullPage)
 
@@ -50,16 +68,18 @@ object ReadingOrderSorter {
 
         for (panel in layout.panels) {
             val bubbles = layout.bubblesByPanel[panel.id].orEmpty()
-            stepIndex++
-            steps.add(
-                CameraStep.PanelFocus(
-                    index = stepIndex,
-                    panelId = panel.id,
-                    normalizedBounds = panel.bounds,
-                    normalizedPolygon = panel.polygon,
-                    hasBubbles = bubbles.isNotEmpty()
+            if (panel.id != FULL_PAGE_PANEL_ID) {
+                stepIndex++
+                steps.add(
+                    CameraStep.PanelFocus(
+                        index = stepIndex,
+                        panelId = panel.id,
+                        normalizedBounds = panel.bounds,
+                        normalizedPolygon = panel.polygon,
+                        hasBubbles = bubbles.isNotEmpty()
+                    )
                 )
-            )
+            }
 
             for (orderedBubble in bubbles) {
                 val b = orderedBubble.bubble
@@ -79,7 +99,64 @@ object ReadingOrderSorter {
         return steps
     }
 
+    /**
+     * Orden de viñetas por corte XY recursivo: se corta en calles horizontales (filas, de arriba
+     * abajo); si no hay, en verticales (columnas, según LTR/RTL); y se repite dentro de cada bloque.
+     * Resuelve el caso de una viñeta alta junto a otras apiladas, que el agrupado por filas rompía.
+     * Si no hay un corte limpio (viñetas solapadas o diagonales) cae al agrupado por filas.
+     */
     private fun sortPanels(
+        panels: List<DetectedPanel>,
+        direction: ReadingDirection
+    ): List<DetectedPanel> = xyCut(panels, direction, depth = 0)
+
+    private fun xyCut(
+        items: List<DetectedPanel>,
+        direction: ReadingDirection,
+        depth: Int
+    ): List<DetectedPanel> {
+        if (items.size <= 1) return items
+        if (depth > 8) return sortPanelsByRows(items, direction)
+
+        val rows = splitByGaps(items, horizontalAxis = false)
+        if (rows.size > 1) return rows.flatMap { xyCut(it, direction, depth + 1) }
+
+        val columns = splitByGaps(items, horizontalAxis = true)
+        if (columns.size > 1) {
+            val ordered = if (direction == ReadingDirection.RTL) columns.reversed() else columns
+            return ordered.flatMap { xyCut(it, direction, depth + 1) }
+        }
+        return sortPanelsByRows(items, direction)
+    }
+
+    /**
+     * Agrupa por huecos libres a lo largo de un eje. horizontalAxis=true mide en X (devuelve
+     * columnas de izquierda a derecha); false mide en Y (devuelve filas de arriba hacia abajo).
+     * Tolera un solapamiento mínimo por ruido del detector.
+     */
+    private fun splitByGaps(
+        items: List<DetectedPanel>,
+        horizontalAxis: Boolean
+    ): List<List<DetectedPanel>> {
+        fun start(p: DetectedPanel) = if (horizontalAxis) p.bounds.left else p.bounds.top
+        fun end(p: DetectedPanel) = if (horizontalAxis) p.bounds.right else p.bounds.bottom
+
+        val sorted = items.sortedBy { start(it) }
+        val groups = mutableListOf<MutableList<DetectedPanel>>()
+        var groupEnd = Float.NEGATIVE_INFINITY
+        for (item in sorted) {
+            if (groups.isEmpty() || start(item) >= groupEnd - GUTTER_TOLERANCE) {
+                groups.add(mutableListOf(item))
+                groupEnd = end(item)
+            } else {
+                groups.last().add(item)
+                groupEnd = max(groupEnd, end(item))
+            }
+        }
+        return groups
+    }
+
+    private fun sortPanelsByRows(
         panels: List<DetectedPanel>,
         direction: ReadingDirection
     ): List<DetectedPanel> {
@@ -151,16 +228,37 @@ object ReadingOrderSorter {
         bubble: DetectedBubble,
         panels: List<DetectedPanel>
     ): DetectedPanel? {
+        if (panels.isEmpty()) return null
         val center = bubble.bounds.center
-        panels.firstOrNull { panel ->
-            BubbleSplitter.isPointInPolygon(center.x, center.y, panel.polygon)
-        }?.let { return it }
 
-        return panels
+        // 1) Viñetas que contienen el centro del globo; si hay varias, la más chica (la más específica)
+        panels.filter { containsPoint(it, center) }
+            .minByOrNull { it.bounds.width * it.bounds.height }
+            ?.let { return it }
+
+        // 2) Mayor intersección
+        panels
             .map { panel -> panel to intersectionArea(bubble.bounds, panel.bounds) }
             .filter { (_, area) -> area > 0f }
             .maxByOrNull { (_, area) -> area }
-            ?.first
+            ?.let { return it.first }
+
+        // 3) Respaldo: la viñeta más cercana. Antes el globo se descartaba en silencio.
+        return panels.minByOrNull { distanceToRect(center, it.bounds) }
+    }
+
+    /** Polígono real si la viñeta no es un rectángulo (más de 4 puntos); si no, su recuadro. */
+    private fun containsPoint(panel: DetectedPanel, p: Offset): Boolean =
+        if (panel.polygon.size > 4) {
+            BubbleSplitter.isPointInPolygon(p.x, p.y, panel.polygon)
+        } else {
+            panel.bounds.contains(p)
+        }
+
+    private fun distanceToRect(point: Offset, rect: Rect): Float {
+        val dx = max(max(rect.left - point.x, 0f), point.x - rect.right)
+        val dy = max(max(rect.top - point.y, 0f), point.y - rect.bottom)
+        return dx * dx + dy * dy
     }
 
     private fun verticalOverlapRatio(a: Rect, b: Rect): Float {
