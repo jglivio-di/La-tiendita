@@ -201,7 +201,7 @@ fun ComicReaderCanvas(
 
     val isPausedByPinch = state.mode is ReaderMode.FreePinchPaused
 
-    val (guidedScale, guidedOffset) = remember(containerSize, imageRect, state.currentStep) {
+    val (guidedScale, guidedOffset) = remember(containerSize, imageRect, state.steps, state.currentStep) {
         when (val step = state.currentStep) {
             CameraStep.FullPage -> 1f to Offset.Zero
             is CameraStep.PanelFocus -> computeCenteredCameraTransform(
@@ -211,13 +211,23 @@ fun ComicReaderCanvas(
                 desiredZoom = 2.0f,
                 fillFraction = 0.88f
             )
-            is CameraStep.BubbleZoom -> computeCenteredCameraTransform(
-                containerSize = containerSize,
-                imageRect = imageRect,
-                normalizedTargetBounds = step.normalizedBounds,
-                desiredZoom = 2.6f,
-                fillFraction = 0.78f
-            )
+            is CameraStep.BubbleZoom -> {
+                val parentPanelBounds = state.steps
+                    .filterIsInstance<CameraStep.PanelFocus>()
+                    .firstOrNull { it.panelId == step.panelId }
+                    ?.normalizedBounds
+                if (parentPanelBounds != null) {
+                    computeCenteredCameraTransform(
+                        containerSize = containerSize,
+                        imageRect = imageRect,
+                        normalizedTargetBounds = parentPanelBounds,
+                        desiredZoom = 2.0f,
+                        fillFraction = 0.88f
+                    )
+                } else {
+                    1f to Offset.Zero
+                }
+            }
         }
     }
 
@@ -307,12 +317,11 @@ fun ComicReaderCanvas(
 }
 
 /**
- * Página con efecto de "popup":
+ * Página con efecto de "popup" estilo Seeneva:
  *  - FullPage: se ve todo nítido.
- *  - PanelFocus: la viñeta "salta" nítida con borde y el resto de la página se desenfoca y oscurece.
- *  - BubbleZoom: el globo salta nítido con halo; la viñeta queda visible pero atenuada y el
- *    resto de la página desenfocado. Así se conserva el contexto, como en Seeneva.
- * Con reduceMotion no hay animación de entrada (las capas aparecen directo).
+ *  - PanelFocus: la viñeta se enfoca nítida y el resto de la página se desenfoca y oscurece.
+ *  - BubbleZoom: la cámara queda quieta en la viñeta y es el propio globo el que se agranda
+ *    nítido sobre ella, atenuando sutilmente la viñeta de fondo sin contornos blancos artificiales.
  */
 @Composable
 fun ComicPageWithBubbleContour(
@@ -327,7 +336,7 @@ fun ComicPageWithBubbleContour(
 ) {
     val focusAmount by animateFloatAsState(
         targetValue = if (isFocusActive && activeStep !is CameraStep.FullPage) 1f else 0f,
-        animationSpec = tween(durationMillis = if (reduceMotion) 0 else 320),
+        animationSpec = tween(durationMillis = if (reduceMotion) 0 else 280),
         label = "focusAmount"
     )
 
@@ -343,25 +352,27 @@ fun ComicPageWithBubbleContour(
         }
     }
 
-    // "Pop" de la viñeta (se repite solo al cambiar de viñeta) y del globo (en cada globo)
+    // "Pop" de la viñeta (al cambiar de viñeta) y agrandamiento del globo (en cada globo)
     val panelPop = remember { Animatable(1f) }
-    val bubblePop = remember { Animatable(1f) }
+    val bubblePop = remember { Animatable(0f) }
     val bubbleKey = (activeStep as? CameraStep.BubbleZoom)?.bubbleId
 
     LaunchedEffect(pageBitmap, activePanelId, reduceMotion) {
         if (reduceMotion || activePanelId == null) {
             panelPop.snapTo(1f)
         } else {
-            panelPop.snapTo(0f)
-            panelPop.animateTo(1f, spring(dampingRatio = 0.75f, stiffness = Spring.StiffnessMediumLow))
+            panelPop.snapTo(0.96f)
+            panelPop.animateTo(1f, spring(dampingRatio = 0.8f, stiffness = Spring.StiffnessMediumLow))
         }
     }
     LaunchedEffect(pageBitmap, bubbleKey, reduceMotion) {
-        if (reduceMotion || bubbleKey == null) {
+        if (bubbleKey == null) {
+            bubblePop.snapTo(0f)
+        } else if (reduceMotion) {
             bubblePop.snapTo(1f)
         } else {
             bubblePop.snapTo(0f)
-            bubblePop.animateTo(1f, spring(dampingRatio = 0.7f, stiffness = Spring.StiffnessMedium))
+            bubblePop.animateTo(1f, spring(dampingRatio = 0.78f, stiffness = Spring.StiffnessMediumLow))
         }
     }
 
@@ -383,45 +394,51 @@ fun ComicPageWithBubbleContour(
             Canvas(modifier = Modifier.fillMaxSize()) {
                 if (focusAmount > 0f) {
                     drawRect(
-                        color = Color.Black.copy(alpha = 0.38f * focusAmount),
+                        color = Color.Black.copy(alpha = 0.42f * focusAmount),
                         topLeft = imageRect.topLeft,
                         size = imageRect.size
                     )
                 }
             }
 
-            // 2) Viñeta nítida "saltando" (atenuada mientras se lee un globo suyo)
+            // 2) Viñeta nítida enfocada (atenuada suavemente mientras se lee un globo suyo)
             if (focusAmount > 0.01f && panelBounds != null) {
                 val panelRect = panelBounds.toContainerRect(imageRect)
                 PopupRegion(
                     pageBitmap = pageBitmap,
-                    pop = panelPop.value,
+                    targetScale = 1f,
+                    animProgress = panelPop.value,
                     amount = focusAmount,
                     origin = panelRect.center,
-                    dimInside = if (activeStep is CameraStep.BubbleZoom) 0.30f else 0f,
-                    glow = false,
+                    dimInside = if (activeStep is CameraStep.BubbleZoom) 0.28f else 0f,
                     buildPath = {
                         Path().apply {
-                            addRoundRect(RoundRect(panelRect, CornerRadius(6.dp.toPx())))
+                            addRoundRect(RoundRect(panelRect, CornerRadius(4.dp.toPx())))
                         }
                     }
                 )
             }
 
-            // 3) Globo nítido "saltando", con halo
+            // 3) Globo nítido que se agranda sobre la viñeta sin contornos blancos
             if (focusAmount > 0.01f && activeStep is CameraStep.BubbleZoom) {
-                val bubbleOrigin = activeStep.normalizedBounds.toContainerRect(imageRect).center
+                val bubbleRect = activeStep.normalizedBounds.toContainerRect(imageRect)
+                val panelRect = (panelBounds ?: Rect(0f, 0f, 1f, 1f)).toContainerRect(imageRect)
+                // Escala objetivo adaptativa: agranda globos chicos/medianos sin desbordar la viñeta
+                val maxFitScaleX = (panelRect.width * 0.86f) / bubbleRect.width.coerceAtLeast(1f)
+                val maxFitScaleY = (panelRect.height * 0.82f) / bubbleRect.height.coerceAtLeast(1f)
+                val bubbleTargetScale = min(1.42f, min(maxFitScaleX, maxFitScaleY)).coerceIn(1.12f, 1.42f)
+
                 PopupRegion(
                     pageBitmap = pageBitmap,
-                    pop = bubblePop.value,
+                    targetScale = bubbleTargetScale,
+                    animProgress = bubblePop.value,
                     amount = focusAmount,
-                    origin = bubbleOrigin,
+                    origin = bubbleRect.center,
                     dimInside = 0f,
-                    glow = true,
                     buildPath = {
                         activeStep.normalizedPolygon.toContainerPath(
                             imageRect = imageRect,
-                            expandRatio = 0.04f
+                            expandRatio = 0.03f
                         )
                     }
                 )
@@ -459,27 +476,27 @@ fun ComicPageWithBubbleContour(
 }
 
 /**
- * Copia nítida de la página recortada a una región (viñeta o globo), con borde, y una animación
- * de entrada (escala 0.93 -> 1 con leve rebote + fundido) centrada en la propia región.
+ * Copia nítida de la página recortada a una región (viñeta o globo) sin contornos blancos.
+ * Para globos, escala suavemente desde 1.0x hasta [targetScale] alrededor de su centro.
  */
 @Composable
 private fun PopupRegion(
     pageBitmap: ImageBitmap,
-    pop: Float,
+    targetScale: Float,
+    animProgress: Float,
     amount: Float,
     origin: Offset,
     dimInside: Float,
-    glow: Boolean,
     buildPath: DrawScope.() -> Path
 ) {
+    val currentScale = 1f + (targetScale - 1f) * animProgress
     Box(
         modifier = Modifier
             .fillMaxSize()
             .graphicsLayer {
-                val scale = 0.93f + 0.07f * pop
-                scaleX = scale
-                scaleY = scale
-                alpha = (pop * amount).coerceIn(0f, 1f)
+                scaleX = currentScale
+                scaleY = currentScale
+                alpha = amount.coerceIn(0f, 1f)
                 transformOrigin = TransformOrigin(
                     pivotFractionX = if (size.width > 0f) origin.x / size.width else 0.5f,
                     pivotFractionY = if (size.height > 0f) origin.y / size.height else 0.5f
@@ -497,23 +514,11 @@ private fun PopupRegion(
                     clipPath(path) { this@drawWithContent.drawContent() }
                 }
         )
-        Canvas(modifier = Modifier.fillMaxSize()) {
-            val path = buildPath()
-            if (dimInside > 0f) {
+        if (dimInside > 0f) {
+            Canvas(modifier = Modifier.fillMaxSize()) {
+                val path = buildPath()
                 drawPath(path = path, color = Color.Black.copy(alpha = dimInside))
             }
-            if (glow) {
-                drawPath(
-                    path = path,
-                    color = Color.White.copy(alpha = 0.22f),
-                    style = Stroke(width = 7.dp.toPx(), cap = StrokeCap.Round, join = StrokeJoin.Round)
-                )
-            }
-            drawPath(
-                path = path,
-                color = Color.White.copy(alpha = 0.9f),
-                style = Stroke(width = 2.dp.toPx(), cap = StrokeCap.Round, join = StrokeJoin.Round)
-            )
         }
     }
 }

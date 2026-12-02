@@ -29,3 +29,8 @@ Contrato: entrada `[1,H,W,3]`; una salida `[1,4+C,N]` o `[1,N,4+C]`; clases en e
 - **Popup de viñeta/globo:** al avanzar, la viñeta salta nítida con borde y el resto de la página se desenfoca y oscurece (desenfoque real en Android 12+; antes solo se oscurece). En los pasos de globo, el globo salta con halo y la viñeta queda atenuada.
 - **Reducir animaciones:** botón en el HUD; la cámara salta directo y el popup aparece sin animación (útil en NXTPAPER). Se recuerda entre sesiones.
 - **Progreso y salto de página:** barra fina arriba y slider en el HUD. La última página leída se guarda por cómic.
+
+## Ajustes de lectura y detección (v4.5)
+- **Globo con escala propia (estilo Seeneva):** en los pasos de globo la cámara permanece quieta encuadrando la viñeta y es el propio globo el que se agranda suavemente sobre ella.
+- **Sin contornos blancos:** se eliminaron los bordes y halos blancos alrededor de viñetas y globos para una lectura limpia.
+- **Filtro de mini-detecciones:** umbral de área/lado mínimo para descartar globos diminutos y filtro OCR más estricto contra onomatopeyas o glifos sueltos.

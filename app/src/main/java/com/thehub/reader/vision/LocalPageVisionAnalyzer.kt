@@ -34,14 +34,16 @@ interface BubbleOcrEngine {
 }
 
 private const val OCR_PAD = 0.04f
+private const val MIN_BUBBLE_AREA_RATIO = 0.0045f
+private const val MIN_BUBBLE_SIDE_RATIO = 0.028f
 
 class LocalPageVisionAnalyzer(
     private val detector: ComicObjectDetector,
     private val ocrEngine: BubbleOcrEngine? = null,
     private val minPanelConfidence: Float = 0.45f,
-    private val minBubbleConfidence: Float = 0.50f,
-    /** Con OCR activo, un globo sin texto solo se acepta si el detector está MUY seguro. */
-    private val minConfidenceWithoutText: Float = 0.75f
+    private val minBubbleConfidence: Float = 0.55f,
+    /** Con OCR activo, un globo sin texto solo se acepta si el detector está MUY seguro y tiene buen tamaño. */
+    private val minConfidenceWithoutText: Float = 0.85f
 ) : PageVisionAnalyzer, Closeable {
 
     override fun close() {
@@ -67,10 +69,15 @@ class LocalPageVisionAnalyzer(
                 )
             }
 
-        // Orden correcto: detectar -> contorno -> separar globos pegados -> OCR sobre cada globo FINAL.
-        // (Antes el split ocurría después del OCR en el Sorter y se perdía el texto y los ids chocaban.)
+        // Orden correcto: detectar -> filtrar mini-detecciones -> contorno -> separar globos pegados -> OCR.
         val detectedBubbles = rawDetections
-            .filter { it.label.equals("bubble", ignoreCase = true) && it.confidence >= minBubbleConfidence }
+            .filter { det ->
+                if (!det.label.equals("bubble", ignoreCase = true) || det.confidence < minBubbleConfidence) {
+                    return@filter false
+                }
+                val box = det.normalizedBox.clampUnit()
+                isValidBubbleSize(box)
+            }
             .mapIndexed { idx, det ->
                 val clamped = det.normalizedBox.clampUnit()
                 DetectedBubble(
@@ -87,6 +94,7 @@ class LocalPageVisionAnalyzer(
 
         val splitBubbles = detectedBubbles
             .flatMap { BubbleSplitter.splitIfMerged(it) }
+            .filter { isValidBubbleSize(it.bounds) }
             .mapIndexed { idx, bubble -> bubble.copy(id = idx + 1) }
 
         val bubbles = if (ocrEngine == null) {
@@ -98,16 +106,37 @@ class LocalPageVisionAnalyzer(
                         async { bubble.copy(ocrText = extractBubbleText(androidBitmap, bubble.bounds)) }
                     }
                     .awaitAll()
-                    // Falsos positivos (dientes, nubes, efectos claros): sin texto y poca confianza.
-                    .filter { it.ocrText != null || it.confidence >= minConfidenceWithoutText }
+                    // Falsos positivos / onomatopeyas sueltas: sin texto válido y sin alta confianza + tamaño.
+                    .filter { bubble ->
+                        bubble.ocrText != null ||
+                            (bubble.confidence >= minConfidenceWithoutText &&
+                                (bubble.bounds.width * bubble.bounds.height) >= MIN_BUBBLE_AREA_RATIO * 2.5f)
+                    }
             }
         }
 
         return panels to bubbles
     }
 
-    /** Ruido típico del OCR (un punto, un guion, símbolos sueltos) no cuenta como texto. */
-    private fun hasMeaningfulGlyph(text: String): Boolean = text.any { it.isLetterOrDigit() }
+    private fun isValidBubbleSize(box: Rect): Boolean {
+        val w = box.width
+        val h = box.height
+        return w >= MIN_BUBBLE_SIDE_RATIO &&
+            h >= MIN_BUBBLE_SIDE_RATIO &&
+            (w * h) >= MIN_BUBBLE_AREA_RATIO
+    }
+
+    /**
+     * Descarta ruido del OCR y micro-alucinaciones de 1-2 glifos sueltos (como onomatopeyas
+     * japonesas aisladas o trazos). Exige al menos 3 caracteres alfanuméricos o una palabra
+     * corta de >= 2 letras ASCII/latinas (p. ej. "SÍ", "NO", "OK").
+     */
+    private fun hasMeaningfulGlyph(text: String): Boolean {
+        val alnum = text.filter { it.isLetterOrDigit() }
+        if (alnum.length >= 3) return true
+        val latinLetters = alnum.count { it.code < 0x0370 && it.isLetter() }
+        return latinLetters >= 2
+    }
 
     private suspend fun extractBubbleText(
         bitmap: Bitmap,
