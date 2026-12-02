@@ -3,6 +3,7 @@ package com.thehub.reader.viewmodel
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
+import com.thehub.reader.prefs.ReaderPreferences
 import com.thehub.reader.model.AutoPlaySpeed
 import com.thehub.reader.model.CameraStep
 import com.thehub.reader.model.DetectedBubble
@@ -24,6 +25,9 @@ import kotlinx.coroutines.withContext
 
 interface ComicPageSource {
     val title: String
+
+    /** Identificador estable del cómic (para recordar la página). Por defecto, el título. */
+    val id: String get() = title
     val pageCount: Int
     val defaultDirection: ReadingDirection
     suspend fun loadPageBitmap(pageIndex: Int): ImageBitmap
@@ -41,7 +45,8 @@ interface PageVisionAnalyzer {
 
 class ReaderViewModel(
     initialSource: ComicPageSource,
-    private val visionAnalyzer: PageVisionAnalyzer
+    private val visionAnalyzer: PageVisionAnalyzer,
+    private val prefs: ReaderPreferences? = null
 ) : ViewModel() {
 
     private var pageSource: ComicPageSource = initialSource
@@ -64,6 +69,7 @@ class ReaderViewModel(
     private var resumeToAutoPlaySpeed: AutoPlaySpeed? = null
 
     init {
+        _uiState.update { it.copy(reduceMotion = prefs?.reduceMotion ?: false) }
         loadPage(initialPageIndex = 0, startAtLastStep = false)
     }
 
@@ -80,9 +86,26 @@ class ReaderViewModel(
         _uiState.value = PageReaderUiState(
             comicTitle = newSource.title,
             totalPages = newSource.pageCount,
-            direction = newSource.defaultDirection
+            direction = newSource.defaultDirection,
+            reduceMotion = prefs?.reduceMotion ?: false
         )
-        loadPage(initialPageIndex = 0, startAtLastStep = false)
+        // Retoma donde se quedó la última vez (0 si es la primera)
+        val startPage = prefs?.lastPage(newSource.id, newSource.pageCount) ?: 0
+        loadPage(initialPageIndex = startPage, startAtLastStep = false)
+    }
+
+    /** Salto directo a una página desde el slider del HUD. */
+    fun onJumpToPage(page: Int) {
+        val target = page.coerceIn(0, (pageSource.pageCount - 1).coerceAtLeast(0))
+        if (target != _uiState.value.pageIndex) {
+            loadPage(initialPageIndex = target, startAtLastStep = false)
+        }
+    }
+
+    fun onToggleReduceMotion() {
+        val newValue = !_uiState.value.reduceMotion
+        prefs?.reduceMotion = newValue
+        _uiState.update { it.copy(reduceMotion = newValue) }
     }
 
     /**
@@ -116,6 +139,7 @@ class ReaderViewModel(
 
     fun loadPage(initialPageIndex: Int, startAtLastStep: Boolean = false) {
         val targetPage = initialPageIndex.coerceIn(0, (pageSource.pageCount - 1).coerceAtLeast(0))
+        prefs?.saveLastPage(pageSource.id, pageSource.pageCount, targetPage)
         loadJob?.cancel()
         loadJob = viewModelScope.launch {
             _uiState.update { state ->

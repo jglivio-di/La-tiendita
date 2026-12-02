@@ -97,7 +97,8 @@ data class PageReaderUiState(
     val mode: ReaderMode = ReaderMode.Guided,
     val showHud: Boolean = false,
     val showDebugOverlay: Boolean = false,
-    val errorMessage: String? = null
+    val errorMessage: String? = null,
+    val reduceMotion: Boolean = false
 ) {
     val currentStep: CameraStep
         get() = steps.getOrElse(currentStepIndex) { CameraStep.FullPage }

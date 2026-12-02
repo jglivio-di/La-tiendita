@@ -24,3 +24,8 @@ Proyecto Android Studio completo listo para abrir, compilar y probar en disposit
 Poné los modelos YOLOv8/YOLO11 exportados a TFLite (float32 o float16, `imgsz=640`, sin NMS) en `app/src/main/assets/`: `panel_detector.tflite` (clase `panel`) y `bubble_detector.tflite` (clase `bubble`). `MainActivity.buildDetector` los carga solos; lo que falte lo cubre el detector heurístico solo para esa etiqueta, y logcat (tags `TheHub` y `TfliteDetector`) dice qué quedó activo. Entrada admitida `[1,H,W,3]` o `[1,3,H,W]`; salida `[1,4+C,N]` o `[1,N,4+C]`. Revisá la licencia de los modelos antes de distribuir.
 
 Contrato: entrada `[1,H,W,3]`; una salida `[1,4+C,N]` o `[1,N,4+C]`; clases en el orden de `labels` (por defecto `panel`, `bubble`). Revisá la licencia del modelo antes de distribuirlo.
+
+## Experiencia visual (v4)
+- **Popup de viñeta/globo:** al avanzar, la viñeta salta nítida con borde y el resto de la página se desenfoca y oscurece (desenfoque real en Android 12+; antes solo se oscurece). En los pasos de globo, el globo salta con halo y la viñeta queda atenuada.
+- **Reducir animaciones:** botón en el HUD; la cámara salta directo y el popup aparece sin animación (útil en NXTPAPER). Se recuerda entre sesiones.
+- **Progreso y salto de página:** barra fina arriba y slider en el HUD. La última página leída se guarda por cómic.

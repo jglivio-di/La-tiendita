@@ -16,6 +16,7 @@ import androidx.documentfile.provider.DocumentFile
 import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.lifecycle.viewmodel.initializer
 import androidx.lifecycle.viewmodel.viewModelFactory
+import com.thehub.reader.prefs.ReaderPreferences
 import com.thehub.reader.source.CbzComicPageSource
 import com.thehub.reader.source.DemoSampleComicSource
 import com.thehub.reader.ui.ComicReaderScreen
@@ -41,6 +42,7 @@ class MainActivity : ComponentActivity() {
                     initializer {
                         ReaderViewModel(
                             initialSource = DemoSampleComicSource(),
+                            prefs = ReaderPreferences(appContext),
                             visionAnalyzer = LocalPageVisionAnalyzer(
                                 detector = buildDetector(appContext),
                                 ocrEngine = MlKitBubbleOcrEngine()

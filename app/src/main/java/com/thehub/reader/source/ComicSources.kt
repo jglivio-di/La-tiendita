@@ -37,6 +37,7 @@ import java.util.zip.ZipFile
  */
 class CbzComicPageSource private constructor(
     override val title: String,
+    override val id: String,
     private val cacheFile: File,
     private val zip: ZipFile,
     private val imageEntries: List<String>,
@@ -126,6 +127,7 @@ class CbzComicPageSource private constructor(
                     synchronized(liveFiles) { liveFiles.add(cacheFile.name) }
                     CbzComicPageSource(
                         title = title,
+                        id = archiveUri.toString(),
                         cacheFile = cacheFile,
                         zip = zip,
                         imageEntries = images.sortedWith(NaturalOrderComparator),

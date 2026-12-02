@@ -1,5 +1,17 @@
 package com.thehub.reader.ui
 
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.AnimationSpec
+import androidx.compose.animation.core.snap
+import androidx.compose.animation.core.tween
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.RoundRect
+import androidx.compose.ui.graphics.BlurEffect
+import androidx.compose.ui.graphics.TileMode
+import androidx.compose.ui.graphics.TransformOrigin
+import androidx.compose.ui.graphics.drawscope.DrawScope
+import androidx.compose.ui.graphics.drawscope.clipPath
+import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.animateOffsetAsState
@@ -212,14 +224,20 @@ fun ComicReaderCanvas(
     val rawTargetScale = if (isPausedByPinch) manualScale else guidedScale
     val rawTargetOffset = if (isPausedByPinch) manualPan else guidedOffset
 
+    // Con "reducir animaciones" la cámara salta directo (mejor para pantallas NXTPAPER / e-ink)
+    val scaleSpec: AnimationSpec<Float> =
+        if (state.reduceMotion) snap() else spring(stiffness = Spring.StiffnessMediumLow)
+    val offsetSpec: AnimationSpec<Offset> =
+        if (state.reduceMotion) snap() else spring(stiffness = Spring.StiffnessMediumLow)
+
     val animatedScale by animateFloatAsState(
         targetValue = rawTargetScale,
-        animationSpec = spring(stiffness = Spring.StiffnessMediumLow),
+        animationSpec = scaleSpec,
         label = "cameraScale"
     )
     val animatedOffset by animateOffsetAsState(
         targetValue = rawTargetOffset,
-        animationSpec = spring(stiffness = Spring.StiffnessMediumLow),
+        animationSpec = offsetSpec,
         label = "cameraOffset"
     )
 
@@ -281,62 +299,137 @@ fun ComicReaderCanvas(
             imageRect = imageRect,
             steps = state.steps,
             activeStep = state.currentStep,
-            isBubbleSpotlightActive = state.currentStep is CameraStep.BubbleZoom && !isPausedByPinch,
+            isFocusActive = !isPausedByPinch,
+            reduceMotion = state.reduceMotion,
             showDebugOverlay = state.showDebugOverlay
         )
     }
 }
 
+/**
+ * Página con efecto de "popup":
+ *  - FullPage: se ve todo nítido.
+ *  - PanelFocus: la viñeta "salta" nítida con borde y el resto de la página se desenfoca y oscurece.
+ *  - BubbleZoom: el globo salta nítido con halo; la viñeta queda visible pero atenuada y el
+ *    resto de la página desenfocado. Así se conserva el contexto, como en Seeneva.
+ * Con reduceMotion no hay animación de entrada (las capas aparecen directo).
+ */
 @Composable
 fun ComicPageWithBubbleContour(
     pageBitmap: ImageBitmap,
     imageRect: Rect,
     steps: List<CameraStep>,
     activeStep: CameraStep,
-    isBubbleSpotlightActive: Boolean,
+    isFocusActive: Boolean,
+    reduceMotion: Boolean,
     showDebugOverlay: Boolean,
     modifier: Modifier = Modifier
 ) {
+    val focusAmount by animateFloatAsState(
+        targetValue = if (isFocusActive && activeStep !is CameraStep.FullPage) 1f else 0f,
+        animationSpec = tween(durationMillis = if (reduceMotion) 0 else 320),
+        label = "focusAmount"
+    )
+
+    val activePanelId: Int? = when (activeStep) {
+        is CameraStep.PanelFocus -> activeStep.panelId
+        is CameraStep.BubbleZoom -> activeStep.panelId
+        CameraStep.FullPage -> null
+    }
+    // La viñeta sintética de "página completa" no tiene paso PanelFocus: ahí no hay capa de viñeta.
+    val panelBounds: Rect? = remember(steps, activePanelId) {
+        activePanelId?.let { id ->
+            steps.filterIsInstance<CameraStep.PanelFocus>().firstOrNull { it.panelId == id }?.normalizedBounds
+        }
+    }
+
+    // "Pop" de la viñeta (se repite solo al cambiar de viñeta) y del globo (en cada globo)
+    val panelPop = remember { Animatable(1f) }
+    val bubblePop = remember { Animatable(1f) }
+    val bubbleKey = (activeStep as? CameraStep.BubbleZoom)?.bubbleId
+
+    LaunchedEffect(pageBitmap, activePanelId, reduceMotion) {
+        if (reduceMotion || activePanelId == null) {
+            panelPop.snapTo(1f)
+        } else {
+            panelPop.snapTo(0f)
+            panelPop.animateTo(1f, spring(dampingRatio = 0.75f, stiffness = Spring.StiffnessMediumLow))
+        }
+    }
+    LaunchedEffect(pageBitmap, bubbleKey, reduceMotion) {
+        if (reduceMotion || bubbleKey == null) {
+            bubblePop.snapTo(1f)
+        } else {
+            bubblePop.snapTo(0f)
+            bubblePop.animateTo(1f, spring(dampingRatio = 0.7f, stiffness = Spring.StiffnessMedium))
+        }
+    }
+
     Box(modifier = modifier.fillMaxSize()) {
+        // 1) Página de fondo: se desenfoca (API 31+; antes solo se oscurece) cuando hay foco
         Image(
             bitmap = pageBitmap,
             contentDescription = null,
             contentScale = ContentScale.Fit,
-            modifier = Modifier.fillMaxSize()
+            modifier = Modifier
+                .fillMaxSize()
+                .graphicsLayer {
+                    val radius = 9.dp.toPx() * focusAmount
+                    renderEffect = if (radius > 0.5f) BlurEffect(radius, radius, TileMode.Clamp) else null
+                }
         )
 
         if (!imageRect.isEmpty) {
             Canvas(modifier = Modifier.fillMaxSize()) {
-                if (isBubbleSpotlightActive && activeStep is CameraStep.BubbleZoom) {
-                    val bubblePath = activeStep.normalizedPolygon.toContainerPath(
-                        imageRect = imageRect,
-                        expandRatio = 0.04f
-                    )
-                    val pageAreaPath = Path().apply { addRect(imageRect) }
-                    val outsideBubblePath = Path.combine(
-                        operation = PathOperation.Difference,
-                        path1 = pageAreaPath,
-                        path2 = bubblePath
-                    )
-
-                    drawPath(
-                        path = outsideBubblePath,
-                        color = Color.Black.copy(alpha = 0.25f)
-                    )
-
-                    drawPath(
-                        path = bubblePath,
-                        color = Color.White.copy(alpha = 0.88f),
-                        style = Stroke(
-                            width = 2.dp.toPx(),
-                            cap = StrokeCap.Round,
-                            join = StrokeJoin.Round
-                        )
+                if (focusAmount > 0f) {
+                    drawRect(
+                        color = Color.Black.copy(alpha = 0.38f * focusAmount),
+                        topLeft = imageRect.topLeft,
+                        size = imageRect.size
                     )
                 }
+            }
 
-                // Overlay de diagnóstico para visualizar viñetas y contornos detectados durante pruebas
-                if (showDebugOverlay) {
+            // 2) Viñeta nítida "saltando" (atenuada mientras se lee un globo suyo)
+            if (focusAmount > 0.01f && panelBounds != null) {
+                val panelRect = panelBounds.toContainerRect(imageRect)
+                PopupRegion(
+                    pageBitmap = pageBitmap,
+                    pop = panelPop.value,
+                    amount = focusAmount,
+                    origin = panelRect.center,
+                    dimInside = if (activeStep is CameraStep.BubbleZoom) 0.30f else 0f,
+                    glow = false,
+                    buildPath = {
+                        Path().apply {
+                            addRoundRect(RoundRect(panelRect, CornerRadius(6.dp.toPx())))
+                        }
+                    }
+                )
+            }
+
+            // 3) Globo nítido "saltando", con halo
+            if (focusAmount > 0.01f && activeStep is CameraStep.BubbleZoom) {
+                val bubbleOrigin = activeStep.normalizedBounds.toContainerRect(imageRect).center
+                PopupRegion(
+                    pageBitmap = pageBitmap,
+                    pop = bubblePop.value,
+                    amount = focusAmount,
+                    origin = bubbleOrigin,
+                    dimInside = 0f,
+                    glow = true,
+                    buildPath = {
+                        activeStep.normalizedPolygon.toContainerPath(
+                            imageRect = imageRect,
+                            expandRatio = 0.04f
+                        )
+                    }
+                )
+            }
+
+            // Overlay de diagnóstico para visualizar viñetas y contornos detectados durante pruebas
+            if (showDebugOverlay) {
+                Canvas(modifier = Modifier.fillMaxSize()) {
                     steps.forEach { step ->
                         when (step) {
                             is CameraStep.PanelFocus -> {
@@ -365,6 +458,65 @@ fun ComicPageWithBubbleContour(
     }
 }
 
+/**
+ * Copia nítida de la página recortada a una región (viñeta o globo), con borde, y una animación
+ * de entrada (escala 0.93 -> 1 con leve rebote + fundido) centrada en la propia región.
+ */
+@Composable
+private fun PopupRegion(
+    pageBitmap: ImageBitmap,
+    pop: Float,
+    amount: Float,
+    origin: Offset,
+    dimInside: Float,
+    glow: Boolean,
+    buildPath: DrawScope.() -> Path
+) {
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .graphicsLayer {
+                val scale = 0.93f + 0.07f * pop
+                scaleX = scale
+                scaleY = scale
+                alpha = (pop * amount).coerceIn(0f, 1f)
+                transformOrigin = TransformOrigin(
+                    pivotFractionX = if (size.width > 0f) origin.x / size.width else 0.5f,
+                    pivotFractionY = if (size.height > 0f) origin.y / size.height else 0.5f
+                )
+            }
+    ) {
+        Image(
+            bitmap = pageBitmap,
+            contentDescription = null,
+            contentScale = ContentScale.Fit,
+            modifier = Modifier
+                .fillMaxSize()
+                .drawWithContent {
+                    val path = buildPath()
+                    clipPath(path) { this@drawWithContent.drawContent() }
+                }
+        )
+        Canvas(modifier = Modifier.fillMaxSize()) {
+            val path = buildPath()
+            if (dimInside > 0f) {
+                drawPath(path = path, color = Color.Black.copy(alpha = dimInside))
+            }
+            if (glow) {
+                drawPath(
+                    path = path,
+                    color = Color.White.copy(alpha = 0.22f),
+                    style = Stroke(width = 7.dp.toPx(), cap = StrokeCap.Round, join = StrokeJoin.Round)
+                )
+            }
+            drawPath(
+                path = path,
+                color = Color.White.copy(alpha = 0.9f),
+                style = Stroke(width = 2.dp.toPx(), cap = StrokeCap.Round, join = StrokeJoin.Round)
+            )
+        }
+    }
+}
 
 private const val MIN_CAMERA_SCALE = 1f
 private const val MAX_CAMERA_SCALE = 4f

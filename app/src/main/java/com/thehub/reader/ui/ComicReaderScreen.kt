@@ -19,16 +19,21 @@ import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Slider
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.unit.dp
 import com.thehub.reader.model.PageReaderUiState
+import kotlin.math.roundToInt
 import com.thehub.reader.model.ReaderMode
 import com.thehub.reader.viewmodel.ReaderViewModel
 
@@ -50,6 +55,8 @@ fun ComicReaderScreen(
         onToggleAutoPlay = viewModel::onToggleAutoPlay,
         onCycleAutoPlaySpeed = viewModel::onCycleAutoPlaySpeed,
         onToggleDebugOverlay = viewModel::onToggleDebugOverlay,
+        onJumpToPage = viewModel::onJumpToPage,
+        onToggleReduceMotion = viewModel::onToggleReduceMotion,
         onOpenCbzClick = onOpenCbzClick,
         onLoadDemoClick = onLoadDemoClick,
         onPinchPause = viewModel::onPinchPause,
@@ -70,6 +77,8 @@ fun ComicReaderScreenContent(
     onToggleAutoPlay: () -> Unit,
     onCycleAutoPlaySpeed: () -> Unit,
     onToggleDebugOverlay: () -> Unit,
+    onJumpToPage: (Int) -> Unit,
+    onToggleReduceMotion: () -> Unit,
     onOpenCbzClick: () -> Unit,
     onLoadDemoClick: () -> Unit,
     onPinchPause: (com.thehub.reader.model.ManualCameraTransform) -> Unit,
@@ -94,6 +103,18 @@ fun ComicReaderScreenContent(
                 onResumeFromPinch = onResumeFromPinch,
                 onAutoPlayTick = onAutoPlayTick,
                 modifier = Modifier.fillMaxSize()
+            )
+        }
+
+        if (state.totalPages > 1) {
+            LinearProgressIndicator(
+                progress = { (state.pageIndex + 1f) / state.totalPages },
+                modifier = Modifier
+                    .align(Alignment.TopCenter)
+                    .fillMaxWidth()
+                    .height(2.dp),
+                color = Color.White.copy(alpha = 0.55f),
+                trackColor = Color.Transparent
             )
         }
 
@@ -175,11 +196,24 @@ fun ComicReaderScreenContent(
                         modifier = Modifier.padding(14.dp),
                         verticalArrangement = Arrangement.spacedBy(10.dp)
                     ) {
+                        var dragValue by remember(state.pageIndex) { mutableStateOf<Float?>(null) }
+                        val shownPage = dragValue?.roundToInt() ?: (state.pageIndex + 1)
                         Text(
-                            text = "${state.comicTitle} • Pág. ${state.pageIndex + 1}/${state.totalPages} • Paso ${state.currentStepIndex + 1}/${state.steps.size}",
+                            text = "${state.comicTitle} • Pág. $shownPage/${state.totalPages} • Paso ${state.currentStepIndex + 1}/${state.steps.size}",
                             color = Color.White,
                             style = MaterialTheme.typography.labelLarge
                         )
+                        if (state.totalPages > 1) {
+                            Slider(
+                                value = dragValue ?: (state.pageIndex + 1).toFloat(),
+                                onValueChange = { dragValue = it },
+                                onValueChangeFinished = {
+                                    dragValue?.let { onJumpToPage(it.roundToInt() - 1) }
+                                    dragValue = null
+                                },
+                                valueRange = 1f..state.totalPages.toFloat()
+                            )
+                        }
                         FlowRow(
                             horizontalArrangement = Arrangement.spacedBy(8.dp),
                             verticalArrangement = Arrangement.spacedBy(8.dp)
@@ -200,6 +234,9 @@ fun ComicReaderScreenContent(
                                 FilledTonalButton(onClick = onCycleAutoPlaySpeed) {
                                     Text(autoPlayState.speed.label)
                                 }
+                            }
+                            FilledTonalButton(onClick = onToggleReduceMotion) {
+                                Text(if (state.reduceMotion) "Animaciones: reducidas" else "Animaciones: normales")
                             }
                             FilledTonalButton(onClick = onToggleDebugOverlay) {
                                 Text(if (state.showDebugOverlay) "Ocultar Cajas" else "Ver Detección")
