@@ -14,7 +14,6 @@ import android.os.ParcelFileDescriptor
 import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
-import be.stef.rar.Unrar5j
 import com.github.junrar.Archive
 import com.github.junrar.rarfile.FileHeader
 import com.thehub.reader.model.ReadingDirection
@@ -24,6 +23,14 @@ import com.thehub.reader.render.HighResRegionCapableSource
 import com.thehub.reader.viewmodel.ComicPageSource
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import net.sf.sevenzipjbinding.ExtractAskMode
+import net.sf.sevenzipjbinding.ExtractOperationResult
+import net.sf.sevenzipjbinding.IArchiveExtractCallback
+import net.sf.sevenzipjbinding.ISequentialOutStream
+import net.sf.sevenzipjbinding.PropID
+import net.sf.sevenzipjbinding.SevenZip
+import net.sf.sevenzipjbinding.SevenZipException
+import net.sf.sevenzipjbinding.impl.RandomAccessFileInStream
 import org.apache.commons.compress.archivers.sevenz.SevenZFile
 import org.xmlpull.v1.XmlPullParser
 import org.xmlpull.v1.XmlPullParserFactory
@@ -481,25 +488,75 @@ class CbzComicPageSource private constructor(
             fingerprint: String,
             onProgress: ((String) -> Unit)?
         ): CbzComicPageSource {
-            if (runCatching { Unrar5j.isEncrypted(cacheFile.absolutePath) }.getOrDefault(false)) {
-                throw IOException("Este archivo .CBR (RAR5) está protegido con contraseña.")
-            }
-
             val extractDir = File(parentDir, "extract_rar5_$stamp").apply { mkdirs() }
+            val images = mutableListOf<String>()
+            var comicInfoFile: File? = null
+
             try {
                 onProgress?.invoke("Extrayendo archivo CBR (RAR5)...")
-                Unrar5j.extract(cacheFile.absolutePath, extractDir.absolutePath, null)
+                RandomAccessFile(cacheFile, "r").use { raf ->
+                    SevenZip.openInArchive(null, RandomAccessFileInStream(raf)).use { inArchive ->
+                        var currentOut: FileOutputStream? = null
+                        val callback = object : IArchiveExtractCallback {
+                            override fun prepareOperation(extractAskMode: ExtractAskMode) = Unit
+                            override fun setTotal(total: Long) = Unit
+                            override fun setCompleted(complete: Long) = Unit
 
-                val images = mutableListOf<String>()
-                var comicInfoFile: File? = null
-                extractDir.walkTopDown().filter { it.isFile }.forEach { file ->
-                    val rel = file.relativeTo(extractDir).path.replace('\\', '/')
-                    val fileName = file.name
-                    val lower = rel.lowercase()
-                    when {
-                        fileName.equals("ComicInfo.xml", ignoreCase = true) -> comicInfoFile = file
-                        isIgnoredEntry(rel) -> Unit
-                        IMAGE_EXT.any { lower.endsWith(it) } -> images.add(rel)
+                            override fun getStream(
+                                index: Int,
+                                extractAskMode: ExtractAskMode
+                            ): ISequentialOutStream? {
+                                runCatching { currentOut?.close() }
+                                currentOut = null
+                                if (extractAskMode != ExtractAskMode.EXTRACT) return null
+
+                                val isFolder = inArchive.getProperty(index, PropID.IS_FOLDER) as? Boolean ?: false
+                                if (isFolder) return null
+
+                                val isEncrypted = inArchive.getProperty(index, PropID.ENCRYPTED) as? Boolean ?: false
+                                if (isEncrypted) throw SevenZipException("PASSWORD_REQUIRED")
+
+                                val rawPath = (inArchive.getProperty(index, PropID.PATH) as? String) ?: "page_$index"
+                                val normalized = rawPath.replace('\\', '/')
+                                val fileName = normalized.substringAfterLast('/')
+                                val lower = normalized.lowercase()
+
+                                val relPath = when {
+                                    fileName.equals("ComicInfo.xml", ignoreCase = true) -> "ComicInfo.xml"
+                                    !isIgnoredEntry(normalized) && IMAGE_EXT.any { lower.endsWith(it) } ->
+                                        sanitizeRelativePath(normalized, index)
+                                    else -> return null
+                                }
+
+                                val dst = File(extractDir, relPath)
+                                dst.parentFile?.mkdirs()
+                                val fos = FileOutputStream(dst)
+                                currentOut = fos
+                                if (relPath == "ComicInfo.xml") {
+                                    comicInfoFile = dst
+                                } else {
+                                    images.add(relPath)
+                                }
+                                return ISequentialOutStream { data ->
+                                    fos.write(data)
+                                    data.size
+                                }
+                            }
+
+                            override fun setOperationResult(extractOperationResult: ExtractOperationResult) {
+                                runCatching { currentOut?.close() }
+                                currentOut = null
+                                if (extractOperationResult == ExtractOperationResult.WRONG_PASSWORD) {
+                                    throw SevenZipException("PASSWORD_REQUIRED")
+                                }
+                            }
+                        }
+
+                        try {
+                            inArchive.extract(null, false, callback)
+                        } finally {
+                            runCatching { currentOut?.close() }
+                        }
                     }
                 }
 
@@ -508,8 +565,9 @@ class CbzComicPageSource private constructor(
                     throw IOException("El archivo CBR no contiene imágenes (JPG/PNG/WEBP)")
                 }
 
-                val direction = comicInfoFile?.let { parseComicInfoDirection(it.readBytes()) }
-                    ?: ReadingDirection.LTR
+                val direction = comicInfoFile?.takeIf { it.exists() }?.let {
+                    parseComicInfoDirection(it.readBytes())
+                } ?: ReadingDirection.LTR
 
                 synchronized(liveFiles) {
                     liveFiles.add(cacheFile.name)
@@ -528,7 +586,11 @@ class CbzComicPageSource private constructor(
                 )
             } catch (e: Exception) {
                 extractDir.deleteRecursively()
-                throw IOException("No se pudo abrir el CBR (RAR5): ${e.message ?: "error"}", e)
+                val msg = e.message.orEmpty()
+                if (msg.contains("PASSWORD_REQUIRED") || msg.contains("password", ignoreCase = true)) {
+                    throw IOException("Este archivo .CBR (RAR5) está protegido con contraseña.", e)
+                }
+                throw IOException("No se pudo abrir el CBR (RAR5): ${msg.ifBlank { "error" }}", e)
             }
         }
 

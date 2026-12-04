@@ -75,7 +75,7 @@ dependencies {
     implementation("androidx.documentfile:documentfile:1.0.1")
     // Soporte RAR4, RAR5 y 7Z / CB7
     implementation("com.github.junrar:junrar:7.5.5")
-    implementation("io.github.realburst:unrar5j:2.0.3")
+    implementation("com.github.omicronapps:7-Zip-JBinding-4Android:Release-16.02-2.03")
     implementation("org.apache.commons:commons-compress:1.26.2")
     implementation("org.tukaani:xz:1.9")
     implementation("org.slf4j:slf4j-nop:2.0.13")

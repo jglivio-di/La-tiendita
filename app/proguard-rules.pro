@@ -9,11 +9,11 @@
 -keep class com.google.mlkit.** { *; }
 -dontwarn com.google.mlkit.**
 
-# Archive extractors (junrar, unrar5j, commons-compress, xz)
+# Archive extractors (junrar, 7-Zip-JBinding, commons-compress, xz)
 -keep class com.github.junrar.** { *; }
--keep class be.stef.rar.** { *; }
+-keep class net.sf.sevenzipjbinding.** { *; }
 -dontwarn com.github.junrar.**
--dontwarn be.stef.rar.**
+-dontwarn net.sf.sevenzipjbinding.**
 -dontwarn org.apache.commons.compress.**
 -dontwarn org.tukaani.xz.**
 -dontwarn javax.naming.**
