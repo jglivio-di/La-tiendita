@@ -48,3 +48,13 @@ Contrato: entrada `[1,H,W,3]`; una salida `[1,4+C,N]` o `[1,N,4+C]`; clases en e
 ## Soporte CBR y recorte exacto al trazo de tinta (v4.8)
 - **Soporte `.CBR` y `.CBZ`:** lectura nativa de archivos RAR/RAR4/RAR5 (`.cbr`) mediante `junrar` y detección automática por firma mágica de archivo, manteniendo soporte para `ComicInfo.xml`.
 - **Recorte exacto por el borde negro:** crecimiento guiado por luminosidad sobre los píxeles oscuros conectados al interior blanco del globo + trazado de contorno perimetral (Moore-Neighbor + Douglas-Peucker) sin halos ni fondo circundante.
+
+## Selector universal, diagnóstico RAR5 y recorte al borde de tinta (v4.9)
+- **Selector sin bloqueo de `.cbr`:** el selector de Android usa `*/*` y resuelve el nombre real del archivo vía `OpenableColumns.DISPLAY_NAME`, permitiendo seleccionar cualquier `.cbr` o `.cbz` desde cualquier gestor de archivos.
+- **Detección RAR4 / RAR5:** identifica por cabecera si el `.cbr` es RAR4 (soportado) o RAR5 (mostrando aviso claro en pantalla).
+- **Recorte exacto sin halo exterior:** `expandRatio = 0.0f`, crecimiento de tinta en 4 vecinos (`maxInkSteps <= 4`) y margen acotado para evitar fugas hacia calles blancas o globos adyacentes.
+
+## Renderizado HD bajo demanda + Soporte CBR/CBZ/7Z + Contorno limpio (v5.0)
+- **Motor `HighResRegionRenderer` (`BitmapRegionDecoder`):** al enfocar una viñeta, agrandar un globo o pellizcar libremente (`> 1.15x`), decodifica la región exacta directamente desde los bytes originales (JPG/PNG/WEBP) a resolución nativa 1:1 con `FilterQuality.High` y caché LRU, eliminando el pixelado por zoom.
+- **Compatibilidad ampliada de archivos:** selector universal (`*/*` + `OpenableColumns.DISPLAY_NAME`) y detección por cabecera para `.cbz`/`.zip`, `.cbr`/`.rar` (RAR4) y `.cb7`/`.7z`, más diagnóstico claro si un `.cbr` fue empaquetado con RAR5.
+- **Trazado de globos y cartelas mejorado:** apertura morfológica para eliminar pelusas externas, detección de cartelas rectangulares con trama gris y umbral conservador en `BubbleSplitter` para no partir globos dobles en "8".

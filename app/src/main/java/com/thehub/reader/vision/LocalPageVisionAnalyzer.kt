@@ -9,11 +9,11 @@ import com.thehub.reader.model.DetectedBubble
 import com.thehub.reader.model.DetectedPanel
 import com.thehub.reader.model.RawPoint
 import com.thehub.reader.viewmodel.PageVisionAnalyzer
-import java.io.Closeable
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
+import java.io.Closeable
 import kotlin.math.PI
 import kotlin.math.cos
 import kotlin.math.max
@@ -33,9 +33,9 @@ interface BubbleOcrEngine {
     suspend fun recognizeText(croppedBubble: Bitmap): String?
 }
 
-private const val OCR_PAD = 0.04f
-private const val MIN_BUBBLE_AREA_RATIO = 0.0045f
-private const val MIN_BUBBLE_SIDE_RATIO = 0.028f
+private const val OCR_PAD = 0.03f
+private const val MIN_BUBBLE_AREA_RATIO = 0.0055f
+private const val MIN_BUBBLE_SIDE_RATIO = 0.032f
 
 class LocalPageVisionAnalyzer(
     private val detector: ComicObjectDetector,
@@ -69,7 +69,6 @@ class LocalPageVisionAnalyzer(
                 )
             }
 
-        // Orden correcto: detectar -> filtrar mini-detecciones -> contorno -> separar globos pegados -> OCR.
         val detectedBubbles = rawDetections
             .filter { det ->
                 if (!det.label.equals("bubble", ignoreCase = true) || det.confidence < minBubbleConfidence) {
@@ -106,7 +105,6 @@ class LocalPageVisionAnalyzer(
                         async { bubble.copy(ocrText = extractBubbleText(androidBitmap, bubble.bounds)) }
                     }
                     .awaitAll()
-                    // Falsos positivos / onomatopeyas sueltas: sin texto válido y sin alta confianza + tamaño.
                     .filter { bubble ->
                         bubble.ocrText != null ||
                             (bubble.confidence >= minConfidenceWithoutText &&
@@ -126,11 +124,6 @@ class LocalPageVisionAnalyzer(
             (w * h) >= MIN_BUBBLE_AREA_RATIO
     }
 
-    /**
-     * Descarta ruido del OCR y micro-alucinaciones de 1-2 glifos sueltos (como onomatopeyas
-     * japonesas aisladas o trazos). Exige al menos 3 caracteres alfanuméricos o una palabra
-     * corta de >= 2 letras ASCII/latinas (p. ej. "SÍ", "NO", "OK").
-     */
     private fun hasMeaningfulGlyph(text: String): Boolean {
         val alnum = text.filter { it.isLetterOrDigit() }
         if (alnum.length >= 3) return true
@@ -143,29 +136,25 @@ class LocalPageVisionAnalyzer(
         normalizedBox: Rect
     ): String? {
         val engine = ocrEngine ?: return null
-        // Margen del 4%: una caja ajustada puede cortar el borde de letras y signos.
         val padX = normalizedBox.width * OCR_PAD
         val padY = normalizedBox.height * OCR_PAD
         val l = ((normalizedBox.left - padX) * bitmap.width).toInt().coerceIn(0, bitmap.width - 1)
         val t = ((normalizedBox.top - padY) * bitmap.height).toInt().coerceIn(0, bitmap.height - 1)
         val r = ((normalizedBox.right + padX) * bitmap.width).toInt().coerceIn(l + 1, bitmap.width)
         val b = ((normalizedBox.bottom + padY) * bitmap.height).toInt().coerceIn(t + 1, bitmap.height)
-        val left = l
-        val top = t
         val width = r - l
         val height = b - t
 
         if (width < 8 || height < 8) return null
 
-        val crop = Bitmap.createBitmap(bitmap, left, top, width, height)
+        val crop = Bitmap.createBitmap(bitmap, left = l, top = t, width = width, height = height)
         return try {
             engine.recognizeText(crop)?.trim()?.takeIf { hasMeaningfulGlyph(it) }
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            null // un OCR fallido no debe impedir mostrar la página
+            null
         } finally {
-            // createBitmap puede devolver el MISMO bitmap si el recorte es la imagen completa.
             if (crop !== bitmap) crop.recycle()
         }
     }
@@ -187,20 +176,18 @@ class LocalPageVisionAnalyzer(
 
 object BubbleContourExtractor {
 
-    private const val WORK_SIDE = 220         // alta resolución para seguir el trazo de tinta con fidelidad
-    private const val MAX_LEAK_BORDER = 0.45f // si la región toca más del 45% del borde, es fuga al fondo
-    private const val MIN_AREA = 0.14f        // región demasiado chica = no es el globo
+    private const val WORK_SIDE = 240
+    private const val MAX_LEAK_BORDER = 0.32f
+    private const val MIN_AREA = 0.16f
 
     /**
-     * Trazado exacto del contorno exterior de la línea negra del globo:
-     *  1. Recorta el box con margen del 10% a resolución de hasta 220 px.
-     *  2. Segmenta el interior claro del globo (componente conectada central) y rellena texto interno.
-     *  3. Absorbe ÚNICAMENTE los píxeles oscuros adyacentes al blanco del globo (la línea negra de tinta,
-     *     siguiendo la conectividad de píxeles oscuros dentro de una banda máxima de ~4 px desde el blanco),
-     *     sin invadir el fondo claro/oscuro exterior.
-     *  4. Extrae el contorno poligonal ordenado del perímetro exterior mediante rastreo de frontera
-     *     (Moore-Neighbor contour tracing) + simplificación Douglas-Peucker de tolerancia fina (0.65 px),
-     *     conservando concavidades, picos de grito y colas de diálogo con precisión sub-píxel.
+     * Trazado exacto del contorno exterior del globo de diálogo o cartela:
+     *  - Si el recorte corresponde a una cartela narrativa rectangular con marco recto o trama gris
+     *    (p. ej. "[TÉCNICO GUADAÑA MAKA]"), ajusta un rectángulo biselado limpio sobre los bordes
+     *    oscuros del marco para evitar mordeduras sobre la trama punteada.
+     *  - Si es un globo orgánico, detecta el interior claro, rellena el texto, absorbe SOLO la
+     *    línea negra de tinta en 4 vecinos (`maxInkSteps <= 3`), limpia pelusas externas mediante
+     *    apertura morfológica y traza el polígono con Moore-Neighbor + Douglas-Peucker fino.
      */
     fun extractOrganicContour(
         bitmap: Bitmap,
@@ -213,7 +200,7 @@ object BubbleContourExtractor {
 
         val boxW = (normalizedBox.right - normalizedBox.left) * bw
         val boxH = (normalizedBox.bottom - normalizedBox.top) * bh
-        val pad = (0.10f * max(boxW, boxH)).toInt()
+        val pad = (0.055f * kotlin.math.min(boxW, boxH)).toInt().coerceIn(3, 16)
         val left = ((normalizedBox.left * bw).toInt() - pad).coerceIn(0, bw - 1)
         val top = ((normalizedBox.top * bh).toInt() - pad).coerceIn(0, bh - 1)
         val right = ((normalizedBox.right * bw).toInt() + pad).coerceIn(left + 1, bw)
@@ -236,22 +223,26 @@ object BubbleContourExtractor {
 
         val g = FloatArray(n) { pixelLuma(px[it]) }
 
-        // 1. Umbral adaptativo respecto al blanco interior del globo (percentil 88 del centro)
-        val cx0 = (sw * 0.22f).toInt(); val cx1 = (sw * 0.78f).toInt()
-        val cy0 = (sh * 0.22f).toInt(); val cy1 = (sh * 0.78f).toInt()
+        // Detectar si es una cartela rectangular con trama gris (mediana interior entre 135 y 228
+        // y bordes rectos alineados al bounding box del detector).
+        detectRectangularCaptionBox(g, sw, sh, left, top, k, bw, bh)?.let { return it }
+
+        // 1. Blanco interior del globo (percentil 88 del centro)
+        val cx0 = (sw * 0.24f).toInt(); val cx1 = (sw * 0.76f).toInt()
+        val cy0 = (sh * 0.24f).toInt(); val cy1 = (sh * 0.76f).toInt()
         val center = ArrayList<Float>((cx1 - cx0) * (cy1 - cy0))
         for (y in cy0 until cy1) for (x in cx0 until cx1) center.add(g[y * sw + x])
         if (center.isEmpty()) return fallback
         center.sort()
         val whiteRef = center[(center.size * 0.88f).toInt().coerceAtMost(center.size - 1)]
-        val whiteThreshold = max(135f, whiteRef - 38f)
+        val whiteThreshold = max(145f, whiteRef - 32f)
         val bright = BooleanArray(n) { g[it] >= whiteThreshold }
 
-        // 2. Componente conectada (4-vecinos) que más cubre el centro del globo
+        // 2. Componente conectada (4-vecinos) que más cubre el centro del box
         val label = IntArray(n)
         val queue = IntArray(n)
-        val sx0 = (sw * 0.28f).toInt(); val sx1 = (sw * 0.72f).toInt()
-        val sy0 = (sh * 0.28f).toInt(); val sy1 = (sh * 0.72f).toInt()
+        val sx0 = (sw * 0.30f).toInt(); val sx1 = (sw * 0.70f).toInt()
+        val sy0 = (sh * 0.30f).toInt(); val sy1 = (sh * 0.70f).toInt()
         var bestLabel = 0
         var bestSeeds = 0
         var nextLabel = 0
@@ -317,10 +308,8 @@ object BubbleContourExtractor {
         }
         if (borderFilled > MAX_LEAK_BORDER * (2 * (sw + sh))) return fallback
 
-        // 4. Absorber SOLO el trazo negro de tinta que rodea el blanco del globo.
-        // Hacemos crecer la máscara hacia píxeles oscuros (inkThreshold) conectados al borde blanco,
-        // limitado a un radio máximo de trazo (maxInkSteps) para no invadir fondos oscuros externos.
-        val inkThreshold = minOf(155f, whiteThreshold - 28f)
+        // 4. Absorber SOLO el trazo negro de tinta pegado al borde del globo blanco (4-vecinos, <= 3 px).
+        val inkThreshold = minOf(140f, whiteThreshold - 38f)
         val mask = BooleanArray(n) { !outside[it] }
         val dist = IntArray(n) { if (mask[it]) 0 else -1 }
         head = 0
@@ -328,9 +317,9 @@ object BubbleContourExtractor {
         for (i in 0 until n) {
             if (mask[i]) queue[tail++] = i
         }
-        val maxInkSteps = max(3, (minOf(sw, sh) * 0.032f).toInt().coerceAtMost(6))
-        val dx8 = intArrayOf(-1, 0, 1, -1, 1, -1, 0, 1)
-        val dy8 = intArrayOf(-1, -1, -1, 0, 0, 1, 1, 1)
+        val maxInkSteps = max(2, (kotlin.math.min(sw, sh) * 0.018f).toInt().coerceAtMost(3))
+        val dx4 = intArrayOf(-1, 1, 0, 0)
+        val dy4 = intArrayOf(0, 0, -1, 1)
 
         while (head < tail) {
             val p = queue[head++]
@@ -338,9 +327,9 @@ object BubbleContourExtractor {
             if (d >= maxInkSteps) continue
             val x = p % sw
             val y = p / sw
-            for (dir in 0 until 8) {
-                val nx = x + dx8[dir]
-                val ny = y + dy8[dir]
+            for (dir in 0 until 4) {
+                val nx = x + dx4[dir]
+                val ny = y + dy4[dir]
                 if (nx !in 1 until (sw - 1) || ny !in 1 until (sh - 1)) continue
                 val np = ny * sw + nx
                 if (dist[np] == -1 && g[np] < inkThreshold) {
@@ -351,14 +340,14 @@ object BubbleContourExtractor {
             }
         }
 
-        // Cierre morfológico suave (dilatar 1px y erosionar 1px) para alisar dientes de sierra del antialiasing
-        val closed = closeMask(mask, sw, sh)
+        // Apertura suave para afeitar pelusas sueltas de 1px y cierre posterior para sellar el borde
+        val cleanMask = closeMask(openMask(mask, sw, sh), sw, sh)
 
         // 5. Rastreo exacto de frontera exterior (Moore-Neighbor tracing)
-        val boundary = traceOuterBoundary(closed, sw, sh)
+        val boundary = traceOuterBoundary(cleanMask, sw, sh)
         if (boundary.size < 6) return fallback
 
-        // 6. Simplificación Douglas-Peucker cerrada para eliminar escalones de píxel y conservar forma exacta
+        // 6. Simplificación Douglas-Peucker cerrada
         val simplified = simplifyClosedPolygon(boundary, epsilon = 0.65f)
         if (simplified.size < 4) return fallback
 
@@ -368,6 +357,132 @@ object BubbleContourExtractor {
                 y = ((top + (pyCoord + 0.5f) / k) / bh).coerceIn(0f, 1f)
             )
         }
+    }
+
+    /**
+     * Detecta cartelas rectangulares con fondo tramado/gris (como "[TÉCNICO GUADAÑA MAKA]")
+     * midiendo la alineación de líneas oscuras rectas cerca de los 4 lados del box.
+     */
+    private fun detectRectangularCaptionBox(
+        g: FloatArray,
+        sw: Int,
+        sh: Int,
+        cropLeft: Int,
+        cropTop: Int,
+        k: Float,
+        bw: Int,
+        bh: Int
+    ): List<RawPoint>? {
+        if (sw < 24 || sh < 20) return null
+        val inkThresh = 145f
+
+        fun bestHorizontalEdge(yFrom: Int, yTo: Int): Pair<Int, Float> {
+            var bestY = yFrom
+            var bestRatio = 0f
+            val xStart = (sw * 0.14f).toInt()
+            val xEnd = (sw * 0.86f).toInt()
+            val span = (xEnd - xStart).coerceAtLeast(1)
+            for (y in yFrom..yTo) {
+                var dark = 0
+                for (x in xStart until xEnd) {
+                    val v = minOf(
+                        g[y * sw + x],
+                        g[(y - 1).coerceAtLeast(0) * sw + x],
+                        g[(y + 1).coerceAtMost(sh - 1) * sw + x]
+                    )
+                    if (v < inkThresh) dark++
+                }
+                val ratio = dark.toFloat() / span
+                if (ratio > bestRatio) {
+                    bestRatio = ratio
+                    bestY = y
+                }
+            }
+            return bestY to bestRatio
+        }
+
+        fun bestVerticalEdge(xFrom: Int, xTo: Int): Pair<Int, Float> {
+            var bestX = xFrom
+            var bestRatio = 0f
+            val yStart = (sh * 0.14f).toInt()
+            val yEnd = (sh * 0.86f).toInt()
+            val span = (yEnd - yStart).coerceAtLeast(1)
+            for (x in xFrom..xTo) {
+                var dark = 0
+                for (y in yStart until yEnd) {
+                    val v = minOf(
+                        g[y * sw + x],
+                        g[y * sw + (x - 1).coerceAtLeast(0)],
+                        g[y * sw + (x + 1).coerceAtMost(sw - 1)]
+                    )
+                    if (v < inkThresh) dark++
+                }
+                val ratio = dark.toFloat() / span
+                if (ratio > bestRatio) {
+                    bestRatio = ratio
+                    bestX = x
+                }
+            }
+            return bestX to bestRatio
+        }
+
+        val (topY, topScore) = bestHorizontalEdge(1, (sh * 0.22f).toInt().coerceAtLeast(2))
+        val (botY, botScore) = bestHorizontalEdge((sh * 0.78f).toInt().coerceAtMost(sh - 3), sh - 2)
+        val (leftX, leftScore) = bestVerticalEdge(1, (sw * 0.22f).toInt().coerceAtLeast(2))
+        val (rightX, rightScore) = bestVerticalEdge((sw * 0.78f).toInt().coerceAtMost(sw - 3), sw - 2)
+
+        // Si al menos 3 de los 4 lados tienen un borde recto continuo (> 72% de línea oscura)
+        // y el interior tiene trama gris (percentil 50 < 232), es una cartela rectangular.
+        val straightSides = listOf(topScore, botScore, leftScore, rightScore).count { it >= 0.72f }
+        if (straightSides < 3 || rightX - leftX < 10 || botY - topY < 10) return null
+
+        val inner = ArrayList<Float>()
+        for (y in (topY + 2) until (botY - 1) step 2) {
+            for (x in (leftX + 2) until (rightX - 1) step 2) {
+                inner.add(g[y * sw + x])
+            }
+        }
+        if (inner.size < 16) return null
+        inner.sort()
+        val medianLuma = inner[inner.size / 2]
+        if (medianLuma > 234f) return null // Globo blanco normal: usar trazado orgánico
+
+        val x0 = ((cropLeft + (leftX - 0.5f) / k) / bw).coerceIn(0f, 1f)
+        val y0 = ((cropTop + (topY - 0.5f) / k) / bh).coerceIn(0f, 1f)
+        val x1 = ((cropLeft + (rightX + 1.5f) / k) / bw).coerceIn(0f, 1f)
+        val y1 = ((cropTop + (botY + 1.5f) / k) / bh).coerceIn(0f, 1f)
+
+        return listOf(
+            RawPoint(x0, y0),
+            RawPoint(x1, y0),
+            RawPoint(x1, y1),
+            RawPoint(x0, y1)
+        )
+    }
+
+    private fun openMask(src: BooleanArray, w: Int, h: Int): BooleanArray {
+        // Erosión 4-vecinos seguida de dilatación 4-vecinos: elimina puntas sueltas de 1px sin encoger el globo
+        val ero = BooleanArray(src.size)
+        for (y in 1 until h - 1) {
+            val row = y * w
+            for (x in 1 until w - 1) {
+                val i = row + x
+                if (src[i] && src[i - w] && src[i + w] && src[i - 1] && src[i + 1]) {
+                    ero[i] = true
+                }
+            }
+        }
+        val dil = ero.copyOf()
+        for (y in 1 until h - 1) {
+            val row = y * w
+            for (x in 1 until w - 1) {
+                val i = row + x
+                if (ero[i]) {
+                    dil[i - w] = true; dil[i + w] = true; dil[i - 1] = true; dil[i + 1] = true
+                }
+            }
+        }
+        return dil
     }
 
     private fun closeMask(src: BooleanArray, w: Int, h: Int): BooleanArray {
@@ -399,10 +514,6 @@ object BubbleContourExtractor {
         return ero
     }
 
-    /**
-     * Moore-Neighbor contour tracing en sentido horario sobre máscara binaria.
-     * Devuelve los puntos (x, y) del perímetro exterior exacto sin limitar a forma estrellada.
-     */
     private fun traceOuterBoundary(mask: BooleanArray, w: Int, h: Int): List<Pair<Float, Float>> {
         var startX = -1
         var startY = -1
@@ -418,14 +529,13 @@ object BubbleContourExtractor {
         }
         if (startX == -1) return emptyList()
 
-        // 8 vecinos en orden horario empezando desde Oeste (W)
         val nxOff = intArrayOf(-1, -1, 0, 1, 1, 1, 0, -1)
         val nyOff = intArrayOf(0, -1, -1, -1, 0, 1, 1, 1)
 
         val points = ArrayList<Pair<Float, Float>>(256)
         var cx = startX
         var cy = startY
-        var enterDir = 0 // venimos desde el Oeste (píxel vacío a la izquierda del primer píxel activo)
+        var enterDir = 0
         val maxSteps = w * h * 2
         var steps = 0
 
@@ -437,7 +547,6 @@ object BubbleContourExtractor {
                 val tx = cx + nxOff[dir]
                 val ty = cy + nyOff[dir]
                 if (tx in 0 until w && ty in 0 until h && mask[ty * w + tx]) {
-                    // Retroceder dirección para el siguiente píxel (vecino anterior en sentido horario)
                     enterDir = (dir + 6) % 8
                     cx = tx
                     cy = ty
@@ -456,7 +565,6 @@ object BubbleContourExtractor {
         epsilon: Float
     ): List<Pair<Float, Float>> {
         if (pts.size <= 6) return pts
-        // Dividir por los dos puntos más lejanos para aplicar Douglas-Peucker abierto en dos mitades
         var idxA = 0
         var idxB = pts.size / 2
         var maxDistSq = -1f

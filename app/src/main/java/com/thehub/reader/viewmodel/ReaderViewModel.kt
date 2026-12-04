@@ -1,9 +1,9 @@
 package com.thehub.reader.viewmodel
 
+import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
-import com.thehub.reader.prefs.ReaderPreferences
 import com.thehub.reader.model.AutoPlaySpeed
 import com.thehub.reader.model.CameraStep
 import com.thehub.reader.model.DetectedBubble
@@ -12,10 +12,14 @@ import com.thehub.reader.model.ManualCameraTransform
 import com.thehub.reader.model.PageReaderUiState
 import com.thehub.reader.model.ReaderMode
 import com.thehub.reader.model.ReadingDirection
+import com.thehub.reader.prefs.ReaderPreferences
+import com.thehub.reader.render.HighResRegionCapableSource
+import com.thehub.reader.render.HighResRegionRenderer
 import com.thehub.reader.vision.ReadingOrderSorter
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -50,6 +54,7 @@ class ReaderViewModel(
 ) : ViewModel() {
 
     private var pageSource: ComicPageSource = initialSource
+    private val regionRenderer = HighResRegionRenderer()
 
     private val _uiState = MutableStateFlow(
         PageReaderUiState(
@@ -66,6 +71,7 @@ class ReaderViewModel(
     private var loadJob: Job? = null
     private var openJob: Job? = null
     private var prefetchJob: Job? = null
+    private var regionJob: Job? = null
     private var resumeToAutoPlaySpeed: AutoPlaySpeed? = null
 
     init {
@@ -76,8 +82,10 @@ class ReaderViewModel(
     fun setComicSource(newSource: ComicPageSource) {
         loadJob?.cancel()
         prefetchJob?.cancel()
+        regionJob?.cancel()
         pageDetectionsCache.clear()
         pageBitmapCache.clear()
+        regionRenderer.clear()
         resumeToAutoPlaySpeed = null
         val oldSource = pageSource
         pageSource = newSource
@@ -89,9 +97,45 @@ class ReaderViewModel(
             direction = newSource.defaultDirection,
             reduceMotion = prefs?.reduceMotion ?: false
         )
-        // Retoma donde se quedó la última vez (0 si es la primera)
         val startPage = prefs?.lastPage(newSource.id, newSource.pageCount) ?: 0
         loadPage(initialPageIndex = startPage, startAtLastStep = false)
+    }
+
+    /**
+     * Solicita el renderizado a resolución nativa 1:1 para una región normalizada [normalizedRect]
+     * de la página actual (usado al enfocar viñetas, agrandar globos o hacer pinch-to-zoom).
+     */
+    fun onRequestHighResRegion(
+        normalizedRect: Rect?,
+        targetWidthPx: Int,
+        targetHeightPx: Int,
+        debounceMs: Long = 0L
+    ) {
+        regionJob?.cancel()
+        val hdSource = pageSource as? HighResRegionCapableSource
+        if (normalizedRect == null || hdSource == null) {
+            if (_uiState.value.highResPatch != null) {
+                _uiState.update { it.copy(highResPatch = null) }
+            }
+            return
+        }
+
+        val currentPage = _uiState.value.pageIndex
+        val sourceId = pageSource.id
+        regionJob = viewModelScope.launch {
+            if (debounceMs > 0L) delay(debounceMs)
+            val patch = regionRenderer.renderRegion(
+                sourceId = sourceId,
+                pageIndex = currentPage,
+                source = hdSource,
+                normalizedRect = normalizedRect,
+                targetWidthPx = targetWidthPx,
+                targetHeightPx = targetHeightPx
+            )
+            if (_uiState.value.pageIndex == currentPage) {
+                _uiState.update { it.copy(highResPatch = patch) }
+            }
+        }
     }
 
     /** Salto directo a una página desde el slider del HUD. */
@@ -108,10 +152,6 @@ class ReaderViewModel(
         _uiState.update { it.copy(reduceMotion = newValue) }
     }
 
-    /**
-     * Abre un cómic de forma asíncrona (p. ej. CBZ). Los errores se muestran en
-     * [PageReaderUiState.errorMessage] en lugar de cerrar la app.
-     */
     fun openComic(loader: suspend () -> ComicPageSource) {
         openJob?.cancel()
         openJob = viewModelScope.launch {
@@ -132,6 +172,7 @@ class ReaderViewModel(
     }
 
     override fun onCleared() {
+        regionRenderer.clear()
         pageSource.close()
         (visionAnalyzer as? java.io.Closeable)?.close()
         super.onCleared()
@@ -141,10 +182,12 @@ class ReaderViewModel(
         val targetPage = initialPageIndex.coerceIn(0, (pageSource.pageCount - 1).coerceAtLeast(0))
         prefs?.saveLastPage(pageSource.id, pageSource.pageCount, targetPage)
         loadJob?.cancel()
+        regionJob?.cancel()
         loadJob = viewModelScope.launch {
             _uiState.update { state ->
                 state.copy(
                     pageIndex = targetPage,
+                    highResPatch = null,
                     isLoadingPage = true,
                     errorMessage = null,
                     steps = listOf(CameraStep.FullPage),
@@ -172,6 +215,7 @@ class ReaderViewModel(
                     state.copy(
                         pageIndex = targetPage,
                         pageBitmap = bitmap,
+                        highResPatch = null,
                         isLoadingPage = false,
                         steps = steps,
                         currentStepIndex = resolvedStepIndex
@@ -378,7 +422,7 @@ class ReaderViewModel(
             } catch (e: CancellationException) {
                 throw e
             } catch (_: Exception) {
-                // El prefetch es opcional: si falla, loadPage reintentará y mostrará el error.
+                // El prefetch es opcional
             }
         }
     }

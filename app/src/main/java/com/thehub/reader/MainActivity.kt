@@ -62,9 +62,9 @@ class MainActivity : ComponentActivity() {
                             Intent.FLAG_GRANT_READ_URI_PERMISSION
                         )
                     }
-                    val fileName = DocumentFile.fromSingleUri(context, uri)?.name ?: "Cómic Local.cbz"
+                    val fileName = resolveDisplayName(context, uri) ?: "Cómic Local"
                     // appContext: el ViewModel no debe retener la Activity.
-                    // La apertura (copia + índice del zip) corre en IO dentro del ViewModel.
+                    // La apertura (copia + índice del archivo) corre en IO dentro del ViewModel.
                     viewModel.openComic { CbzComicPageSource.open(appContext, uri, fileName) }
                 }
             }
@@ -73,18 +73,7 @@ class MainActivity : ComponentActivity() {
                 ComicReaderScreen(
                     viewModel = viewModel,
                     onOpenCbzClick = {
-                        cbzPickerLauncher.launch(
-                            arrayOf(
-                                "application/vnd.comicbook+zip",
-                                "application/vnd.comicbook-rar",
-                                "application/x-cbr",
-                                "application/x-rar-compressed",
-                                "application/vnd.rar",
-                                "application/zip",
-                                "application/x-cbz",
-                                "*/*"
-                            )
-                        )
+                        cbzPickerLauncher.launch(arrayOf("*/*"))
                     },
                     onLoadDemoClick = {
                         viewModel.setComicSource(DemoSampleComicSource())
@@ -146,3 +135,25 @@ private fun Context.hasAsset(fileName: String): Boolean =
     } catch (e: Exception) {
         false
     }
+
+private fun resolveDisplayName(context: Context, uri: Uri): String? {
+    runCatching {
+        context.contentResolver.query(
+            uri,
+            arrayOf(android.provider.OpenableColumns.DISPLAY_NAME),
+            null,
+            null,
+            null
+        )?.use { cursor ->
+            if (cursor.moveToFirst()) {
+                val idx = cursor.getColumnIndex(android.provider.OpenableColumns.DISPLAY_NAME)
+                if (idx >= 0) {
+                    val name = cursor.getString(idx)
+                    if (!name.isNullOrBlank()) return name
+                }
+            }
+        }
+    }
+    return DocumentFile.fromSingleUri(context, uri)?.name
+        ?: uri.lastPathSegment?.substringAfterLast('/')
+}

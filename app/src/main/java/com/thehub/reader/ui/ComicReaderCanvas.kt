@@ -2,20 +2,12 @@ package com.thehub.reader.ui
 
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.AnimationSpec
-import androidx.compose.animation.core.snap
-import androidx.compose.animation.core.tween
-import androidx.compose.ui.geometry.CornerRadius
-import androidx.compose.ui.geometry.RoundRect
-import androidx.compose.ui.graphics.BlurEffect
-import androidx.compose.ui.graphics.TileMode
-import androidx.compose.ui.graphics.TransformOrigin
-import androidx.compose.ui.graphics.drawscope.DrawScope
-import androidx.compose.ui.graphics.drawscope.clipPath
-import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.animateOffsetAsState
+import androidx.compose.animation.core.snap
 import androidx.compose.animation.core.spring
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.gestures.awaitEachGesture
@@ -25,30 +17,40 @@ import androidx.compose.foundation.gestures.calculatePan
 import androidx.compose.foundation.gestures.calculateZoom
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.offset
+import androidx.compose.foundation.layout.size
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.drawWithContent
+import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Rect
+import androidx.compose.ui.geometry.RoundRect
 import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.BlurEffect
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.FilterQuality
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.Path
-import androidx.compose.ui.graphics.PathOperation
-import androidx.compose.ui.graphics.StrokeCap
-import androidx.compose.ui.graphics.StrokeJoin
+import androidx.compose.ui.graphics.TileMode
+import androidx.compose.ui.graphics.TransformOrigin
+import androidx.compose.ui.graphics.drawscope.DrawScope
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.drawscope.clipPath
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.input.pointer.positionChange
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.toSize
@@ -58,8 +60,10 @@ import com.thehub.reader.model.ManualCameraTransform
 import com.thehub.reader.model.PageReaderUiState
 import com.thehub.reader.model.RawPoint
 import com.thehub.reader.model.ReaderMode
+import com.thehub.reader.render.HighResPatch
 import kotlinx.coroutines.delay
 import kotlin.math.min
+import kotlin.math.roundToInt
 
 fun computeFitImageRect(
     containerSize: Size,
@@ -102,7 +106,7 @@ fun Rect.toContainerRect(imageRect: Rect): Rect {
 
 fun List<RawPoint>.toContainerPath(
     imageRect: Rect,
-    expandRatio: Float = 0.04f
+    expandRatio: Float = 0.0f
 ): Path {
     val path = Path()
     if (imageRect.isEmpty || size < 3) return path
@@ -149,9 +153,6 @@ fun computeCenteredCameraTransform(
         y = deltaToCenter.y * safeZoom
     )
 
-    // Sin esto, un globo cerca del borde deja bandas negras fuera de la página.
-    // Con el efecto popup el objetivo va siempre centrado; lo que queda fuera de la página
-    // se ve desenfocado/oscuro. (El límite a los bordes se conserva solo para el zoom libre.)
     return safeZoom to pan
 }
 
@@ -165,6 +166,7 @@ fun ComicReaderCanvas(
     onPinchPause: (ManualCameraTransform) -> Unit,
     onResumeFromPinch: (advanceAfterResume: Boolean) -> Unit,
     onAutoPlayTick: (remainingMs: Long, progress: Float) -> Unit,
+    onRequestHighResRegion: (Rect?, Int, Int, Long) -> Unit,
     modifier: Modifier = Modifier
 ) {
     var containerSize by remember { mutableStateOf(Size.Zero) }
@@ -178,11 +180,10 @@ fun ComicReaderCanvas(
         computeFitImageRect(containerSize, imageSize)
     }
 
-    // FIX Auto-Play: la key ya NO incluye state.mode completo (cambiaba en cada tick
-    // de progreso y reiniciaba el efecto). Solo importan: página, paso, velocidad y si está activo.
     val autoSpeed = (state.mode as? ReaderMode.AutoPlay)?.speed
     val latestOnTick by rememberUpdatedState(onAutoPlayTick)
     val latestOnAdvance by rememberUpdatedState(onAdvanceStep)
+    val latestRequestHd by rememberUpdatedState(onRequestHighResRegion)
 
     LaunchedEffect(state.pageIndex, state.currentStep, autoSpeed, state.isLoadingPage) {
         val speed = autoSpeed ?: return@LaunchedEffect
@@ -202,9 +203,6 @@ fun ComicReaderCanvas(
     }
 
     val isPausedByPinch = state.mode is ReaderMode.FreePinchPaused
-
-    // Zona realmente visible, en coordenadas de layout, con la cámara objetivo del paso actual.
-    // Sirve para que el globo agrandado nunca se salga de la pantalla.
 
     val (guidedScale, guidedOffset) = remember(containerSize, imageRect, state.steps, state.currentStep) {
         when (val step = state.currentStep) {
@@ -239,7 +237,6 @@ fun ComicReaderCanvas(
     val rawTargetScale = if (isPausedByPinch) manualScale else guidedScale
     val rawTargetOffset = if (isPausedByPinch) manualPan else guidedOffset
 
-    // Con "reducir animaciones" la cámara salta directo (mejor para pantallas NXTPAPER / e-ink)
     val scaleSpec: AnimationSpec<Float> =
         if (state.reduceMotion) snap() else spring(stiffness = Spring.StiffnessMediumLow)
     val offsetSpec: AnimationSpec<Offset> =
@@ -271,8 +268,75 @@ fun ComicReaderCanvas(
         )
     }
 
-    // Estados "siempre actuales" para el detector de gestos. El pointerInput se crea UNA vez
-    // (key = Unit) y lee estos valores, así un cambio de modo NO cancela el gesto en curso.
+    // Dispara el renderizado HD bajo demanda (BitmapRegionDecoder) cada vez que se enfoca
+    // una viñeta, se agranda un globo o el usuario hace pinch-to-zoom (> 1.15x).
+    LaunchedEffect(
+        state.pageIndex,
+        state.currentStep,
+        isPausedByPinch,
+        manualScale,
+        manualPan,
+        containerSize,
+        imageRect
+    ) {
+        if (containerSize.width <= 0f || containerSize.height <= 0f || imageRect.isEmpty) {
+            return@LaunchedEffect
+        }
+        val screenW = containerSize.width.roundToInt()
+        val screenH = containerSize.height.roundToInt()
+
+        if (isPausedByPinch) {
+            if (manualScale <= 1.15f) {
+                latestRequestHd(null, screenW, screenH, 0L)
+            } else {
+                val cx = containerSize.width / 2f
+                val cy = containerSize.height / 2f
+                val visLeft = cx + (0f - cx - manualPan.x) / manualScale
+                val visTop = cy + (0f - cy - manualPan.y) / manualScale
+                val visRight = cx + (containerSize.width - cx - manualPan.x) / manualScale
+                val visBottom = cy + (containerSize.height - cy - manualPan.y) / manualScale
+
+                val normLeft = ((visLeft - imageRect.left) / imageRect.width).coerceIn(0f, 1f)
+                val normTop = ((visTop - imageRect.top) / imageRect.height).coerceIn(0f, 1f)
+                val normRight = ((visRight - imageRect.left) / imageRect.width).coerceIn(0f, 1f)
+                val normBottom = ((visBottom - imageRect.top) / imageRect.height).coerceIn(0f, 1f)
+
+                if (normRight - normLeft > 0.02f && normBottom - normTop > 0.02f) {
+                    latestRequestHd(
+                        Rect(normLeft, normTop, normRight, normBottom),
+                        screenW,
+                        screenH,
+                        90L
+                    )
+                }
+            }
+        } else {
+            when (val step = state.currentStep) {
+                CameraStep.FullPage -> latestRequestHd(null, screenW, screenH, 0L)
+                is CameraStep.PanelFocus -> {
+                    latestRequestHd(step.normalizedBounds, screenW, screenH, 0L)
+                }
+                is CameraStep.BubbleZoom -> {
+                    val parentPanelBounds = state.steps
+                        .filterIsInstance<CameraStep.PanelFocus>()
+                        .firstOrNull { it.panelId == step.panelId }
+                        ?.normalizedBounds
+                    val targetRect = if (parentPanelBounds != null) {
+                        Rect(
+                            left = minOf(parentPanelBounds.left, step.normalizedBounds.left),
+                            top = minOf(parentPanelBounds.top, step.normalizedBounds.top),
+                            right = maxOf(parentPanelBounds.right, step.normalizedBounds.right),
+                            bottom = maxOf(parentPanelBounds.bottom, step.normalizedBounds.bottom)
+                        )
+                    } else {
+                        step.normalizedBounds
+                    }
+                    latestRequestHd(targetRect, (screenW * 1.4f).roundToInt(), (screenH * 1.4f).roundToInt(), 0L)
+                }
+            }
+        }
+    }
+
     val modeState = rememberUpdatedState(state.mode)
     val cameraState = rememberUpdatedState(activeScale to activeOffset)
     val containerState = rememberUpdatedState(containerSize)
@@ -323,6 +387,7 @@ fun ComicReaderCanvas(
     ) {
         ComicPageWithBubbleContour(
             pageBitmap = pageBitmap,
+            highResPatch = state.highResPatch?.takeIf { it.pageIndex == state.pageIndex },
             imageRect = imageRect,
             steps = state.steps,
             activeStep = state.currentStep,
@@ -335,15 +400,37 @@ fun ComicReaderCanvas(
 }
 
 /**
- * Página con efecto de "popup" estilo Seeneva:
- *  - FullPage: se ve todo nítido.
- *  - PanelFocus: la viñeta se enfoca nítida y el resto de la página se desenfoca y oscurece.
- *  - BubbleZoom: la cámara queda quieta en la viñeta y es el propio globo el que se agranda
- *    nítido sobre ella, atenuando sutilmente la viñeta de fondo sin contornos blancos artificiales.
+ * Superpone un parche decodificado a resolución nativa 1:1 en sus coordenadas exactas dentro
+ * de [imageRect], con filtrado bicúbico/alto (`FilterQuality.High`).
  */
+@Composable
+private fun HighResPatchLayer(
+    patch: HighResPatch?,
+    imageRect: Rect
+) {
+    if (patch == null || imageRect.isEmpty) return
+    val density = LocalDensity.current
+    val dstRect = patch.normalizedRect.toContainerRect(imageRect)
+    if (dstRect.width <= 1f || dstRect.height <= 1f) return
+
+    val widthDp = with(density) { dstRect.width.toDp() }
+    val heightDp = with(density) { dstRect.height.toDp() }
+
+    Image(
+        bitmap = patch.bitmap,
+        contentDescription = null,
+        contentScale = ContentScale.FillBounds,
+        filterQuality = FilterQuality.High,
+        modifier = Modifier
+            .offset { IntOffset(dstRect.left.roundToInt(), dstRect.top.roundToInt()) }
+            .size(widthDp, heightDp)
+    )
+}
+
 @Composable
 fun ComicPageWithBubbleContour(
     pageBitmap: ImageBitmap,
+    highResPatch: HighResPatch?,
     imageRect: Rect,
     steps: List<CameraStep>,
     activeStep: CameraStep,
@@ -364,14 +451,12 @@ fun ComicPageWithBubbleContour(
         is CameraStep.BubbleZoom -> activeStep.panelId
         CameraStep.FullPage -> null
     }
-    // La viñeta sintética de "página completa" no tiene paso PanelFocus: ahí no hay capa de viñeta.
     val panelBounds: Rect? = remember(steps, activePanelId) {
         activePanelId?.let { id ->
             steps.filterIsInstance<CameraStep.PanelFocus>().firstOrNull { it.panelId == id }?.normalizedBounds
         }
     }
 
-    // "Pop" de la viñeta (al cambiar de viñeta) y agrandamiento del globo (en cada globo)
     val panelPop = remember { Animatable(1f) }
     val bubblePop = remember { Animatable(0f) }
     val bubbleKey = (activeStep as? CameraStep.BubbleZoom)?.bubbleId
@@ -396,18 +481,26 @@ fun ComicPageWithBubbleContour(
     }
 
     Box(modifier = modifier.fillMaxSize()) {
-        // 1) Página de fondo: se desenfoca (API 31+; antes solo se oscurece) cuando hay foco
-        Image(
-            bitmap = pageBitmap,
-            contentDescription = null,
-            contentScale = ContentScale.Fit,
+        // 1) Página base (con parche HD superpuesto cuando se hace zoom libre)
+        Box(
             modifier = Modifier
                 .fillMaxSize()
                 .graphicsLayer {
                     val radius = 9.dp.toPx() * focusAmount
                     renderEffect = if (radius > 0.5f) BlurEffect(radius, radius, TileMode.Clamp) else null
                 }
-        )
+        ) {
+            Image(
+                bitmap = pageBitmap,
+                contentDescription = null,
+                contentScale = ContentScale.Fit,
+                filterQuality = FilterQuality.High,
+                modifier = Modifier.fillMaxSize()
+            )
+            if (!isFocusActive) {
+                HighResPatchLayer(patch = highResPatch, imageRect = imageRect)
+            }
+        }
 
         if (!imageRect.isEmpty) {
             Canvas(modifier = Modifier.fillMaxSize()) {
@@ -420,11 +513,13 @@ fun ComicPageWithBubbleContour(
                 }
             }
 
-            // 2) Viñeta nítida enfocada (atenuada suavemente mientras se lee un globo suyo)
+            // 2) Viñeta enfocada a resolución nativa 1:1
             if (focusAmount > 0.01f && panelBounds != null) {
                 val panelRect = panelBounds.toContainerRect(imageRect)
                 PopupRegion(
                     pageBitmap = pageBitmap,
+                    highResPatch = highResPatch,
+                    imageRect = imageRect,
                     targetScale = 1f,
                     animProgress = panelPop.value,
                     amount = focusAmount,
@@ -438,11 +533,9 @@ fun ComicPageWithBubbleContour(
                 )
             }
 
-            // 3) Globo nítido que se agranda sobre la viñeta sin contornos blancos
+            // 3) Globo agrandado a resolución nativa 1:1 sin pérdida de nitidez
             if (focusAmount > 0.01f && activeStep is CameraStep.BubbleZoom) {
                 val bubbleRect = activeStep.normalizedBounds.toContainerRect(imageRect)
-                // La cámara NO se mueve: el globo se agranda sobre la viñeta. La escala y el
-                // desplazamiento salen del área visible (viewport), así nunca se corta en el borde.
                 val margin = 0.05f * min(viewport.width, viewport.height)
                 val inset = Rect(
                     viewport.left + margin, viewport.top + margin,
@@ -464,6 +557,8 @@ fun ComicPageWithBubbleContour(
 
                 PopupRegion(
                     pageBitmap = pageBitmap,
+                    highResPatch = highResPatch,
+                    imageRect = imageRect,
                     targetScale = bubbleTargetScale,
                     translation = bubbleShift,
                     animProgress = bubblePop.value,
@@ -473,13 +568,12 @@ fun ComicPageWithBubbleContour(
                     buildPath = {
                         activeStep.normalizedPolygon.toContainerPath(
                             imageRect = imageRect,
-                            expandRatio = 0.008f
+                            expandRatio = 0.0f
                         )
                     }
                 )
             }
 
-            // Overlay de diagnóstico para visualizar viñetas y contornos detectados durante pruebas
             if (showDebugOverlay) {
                 Canvas(modifier = Modifier.fillMaxSize()) {
                     steps.forEach { step ->
@@ -494,7 +588,7 @@ fun ComicPageWithBubbleContour(
                                 )
                             }
                             is CameraStep.BubbleZoom -> {
-                                val p = step.normalizedPolygon.toContainerPath(imageRect, expandRatio = 0.005f)
+                                val p = step.normalizedPolygon.toContainerPath(imageRect, expandRatio = 0.0f)
                                 drawPath(
                                     path = p,
                                     color = Color(0xFFFFD54F),
@@ -510,13 +604,11 @@ fun ComicPageWithBubbleContour(
     }
 }
 
-/**
- * Copia nítida de la página recortada a una región (viñeta o globo) sin contornos blancos.
- * Para globos, escala suavemente desde 1.0x hasta [targetScale] alrededor de su centro.
- */
 @Composable
 private fun PopupRegion(
     pageBitmap: ImageBitmap,
+    highResPatch: HighResPatch?,
+    imageRect: Rect,
     targetScale: Float,
     animProgress: Float,
     amount: Float,
@@ -541,17 +633,23 @@ private fun PopupRegion(
                 )
             }
     ) {
-        Image(
-            bitmap = pageBitmap,
-            contentDescription = null,
-            contentScale = ContentScale.Fit,
+        Box(
             modifier = Modifier
                 .fillMaxSize()
                 .drawWithContent {
                     val path = buildPath()
                     clipPath(path) { this@drawWithContent.drawContent() }
                 }
-        )
+        ) {
+            Image(
+                bitmap = pageBitmap,
+                contentDescription = null,
+                contentScale = ContentScale.Fit,
+                filterQuality = FilterQuality.High,
+                modifier = Modifier.fillMaxSize()
+            )
+            HighResPatchLayer(patch = highResPatch, imageRect = imageRect)
+        }
         if (dimInside > 0f) {
             Canvas(modifier = Modifier.fillMaxSize()) {
                 val path = buildPath()
@@ -564,13 +662,6 @@ private fun PopupRegion(
 private const val MIN_CAMERA_SCALE = 1f
 private const val MAX_CAMERA_SCALE = 4f
 
-/**
- * Gestos del lector (reemplaza detectTransformGestures + detectTapGestures):
- *  - DOS dedos: zoom/paneo alrededor del centroide. Pausa el modo guiado/Auto-Play.
- *  - UN dedo en modo libre: paneo. En modo guiado un arrastre se ignora (no cuenta como tap).
- *  - Tap = un dedo, sin arrastre, se resuelve al soltar (sin doble-tap => sin latencia).
- *  - El arranque del zoom parte de la cámara ACTUAL (la animada), no de la objetivo: sin saltos.
- */
 private fun Modifier.readerGestures(
     getMode: () -> ReaderMode,
     getCamera: () -> Pair<Float, Offset>,
@@ -627,7 +718,6 @@ private fun Modifier.readerGestures(
                     val newScale = (camScale * zoom).coerceIn(MIN_CAMERA_SCALE, MAX_CAMERA_SCALE)
                     val ratio = newScale / camScale
                     val rel = centroid - center
-                    // Mantiene bajo los dedos el mismo punto de la página mientras cambia la escala.
                     val raw = rel + pan - (rel - camOffset) * ratio
                     camScale = newScale
                     camOffset = if (newScale <= 1.001f) {
@@ -657,7 +747,6 @@ private fun Modifier.readerGestures(
                     }
                 }
             } else {
-                // Quedó un dedo tras un pellizco: se consume para que no cuente como tap.
                 event.changes.forEach { it.consume() }
             }
         } while (event.changes.any { it.pressed })
@@ -668,10 +757,6 @@ private fun Modifier.readerGestures(
     }
 }
 
-/**
- * Limita el paneo para que la página no se escape de la pantalla. El rango siempre incluye el
- * offset con el que arrancó el gesto (anchor): así el paso de cámara guiada a manual no salta.
- */
 private fun clampCameraOffset(
     offset: Offset,
     scale: Float,

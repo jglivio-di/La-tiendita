@@ -10,14 +10,16 @@ import android.graphics.RectF
 import android.net.Uri
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
-import com.thehub.reader.model.ReadingDirection
-import com.thehub.reader.viewmodel.ComicPageSource
-import org.xmlpull.v1.XmlPullParser
-import org.xmlpull.v1.XmlPullParserFactory
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.withContext
 import com.github.junrar.Archive
 import com.github.junrar.rarfile.FileHeader
+import com.thehub.reader.model.ReadingDirection
+import com.thehub.reader.render.HighResRegionCapableSource
+import com.thehub.reader.viewmodel.ComicPageSource
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import org.apache.commons.compress.archivers.sevenz.SevenZFile
+import org.xmlpull.v1.XmlPullParser
+import org.xmlpull.v1.XmlPullParserFactory
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import java.io.File
@@ -26,9 +28,9 @@ import java.util.zip.ZipEntry
 import java.util.zip.ZipFile
 
 /**
- * Lector unificado de .CBZ / .ZIP y .CBR / .RAR locales (Storage Access Framework).
- * Detecta el formato por firma mágica de bytes (PK = ZIP/CBZ, Rar! = RAR/CBR)
- * independientemente de la extensión del archivo.
+ * Lector unificado de .CBZ / .ZIP, .CBR / .RAR y .CB7 / .7Z locales (Storage Access Framework).
+ * Detecta el formato real por firma mágica de bytes independientemente de la extensión del archivo
+ * e implementa [HighResRegionCapableSource] para decodificar recortes en resolución nativa 1:1.
  */
 class CbzComicPageSource private constructor(
     override val title: String,
@@ -37,7 +39,7 @@ class CbzComicPageSource private constructor(
     private val backend: ArchiveBackend,
     private val imageEntries: List<String>,
     override val defaultDirection: ReadingDirection
-) : ComicPageSource {
+) : ComicPageSource, HighResRegionCapableSource {
 
     private sealed interface ArchiveBackend {
         fun readEntryBytes(name: String): ByteArray
@@ -71,10 +73,40 @@ class CbzComicPageSource private constructor(
             }
             override fun close() = Unit
         }
+
+        class SevenZBackend(private val sevenZFile: File) : ArchiveBackend {
+            private val lock = Any()
+            override fun readEntryBytes(name: String): ByteArray = synchronized(lock) {
+                SevenZFile.builder().setFile(sevenZFile).get().use { sz ->
+                    var entry = sz.nextEntry
+                    while (entry != null) {
+                        if (!entry.isDirectory && entry.name == name) {
+                            val bytes = ByteArray(entry.size.toInt())
+                            var offset = 0
+                            while (offset < bytes.size) {
+                                val read = sz.read(bytes, offset, bytes.size - offset)
+                                if (read <= 0) break
+                                offset += read
+                            }
+                            return@synchronized bytes
+                        }
+                        entry = sz.nextEntry
+                    }
+                }
+                throw IOException("Falta la entrada $name en el archivo 7Z/CB7")
+            }
+            override fun close() = Unit
+        }
     }
 
     override val pageCount: Int
         get() = imageEntries.size.coerceAtLeast(1)
+
+    override suspend fun readRawPageBytes(pageIndex: Int): ByteArray? =
+        withContext(Dispatchers.IO) {
+            val name = imageEntries.getOrNull(pageIndex) ?: return@withContext null
+            runCatching { backend.readEntryBytes(name) }.getOrNull()
+        }
 
     override suspend fun loadPageBitmap(pageIndex: Int): ImageBitmap =
         withContext(Dispatchers.IO) {
@@ -123,17 +155,41 @@ class CbzComicPageSource private constructor(
                 fileName.startsWith(".")
         }
 
-        private fun isRarSignature(file: File): Boolean {
-            if (!file.exists() || file.length() < 6) return false
-            val header = ByteArray(6)
-            file.inputStream().use { if (it.read(header) < 6) return false }
-            // RAR4: 52 61 72 21 1A 07 00 | RAR5: 52 61 72 21 1A 07 01 00
-            return header[0] == 0x52.toByte() &&
+        private enum class ArchiveFormat { ZIP, RAR4, RAR5, SEVEN_Z, UNKNOWN }
+
+        private fun detectArchiveFormat(file: File): ArchiveFormat {
+            if (!file.exists() || file.length() < 8) return ArchiveFormat.UNKNOWN
+            val header = ByteArray(8)
+            file.inputStream().use { if (it.read(header) < 8) return ArchiveFormat.UNKNOWN }
+            // ZIP / CBZ: PK (50 4B)
+            if (header[0] == 0x50.toByte() && header[1] == 0x4B.toByte()) {
+                return ArchiveFormat.ZIP
+            }
+            // 7Z / CB7: 37 7A BC AF 27 1C
+            if (header[0] == 0x37.toByte() &&
+                header[1] == 0x7A.toByte() &&
+                header[2] == 0xBC.toByte() &&
+                header[3] == 0xAF.toByte() &&
+                header[4] == 0x27.toByte() &&
+                header[5] == 0x1C.toByte()
+            ) {
+                return ArchiveFormat.SEVEN_Z
+            }
+            // RAR signature: 52 61 72 21 1A 07 ...
+            if (header[0] == 0x52.toByte() &&
                 header[1] == 0x61.toByte() &&
                 header[2] == 0x72.toByte() &&
                 header[3] == 0x21.toByte() &&
                 header[4] == 0x1A.toByte() &&
                 header[5] == 0x07.toByte()
+            ) {
+                return if (header[6] == 0x01.toByte() && header[7] == 0x00.toByte()) {
+                    ArchiveFormat.RAR5
+                } else {
+                    ArchiveFormat.RAR4
+                }
+            }
+            return ArchiveFormat.UNKNOWN
         }
 
         suspend fun open(context: Context, archiveUri: Uri, title: String): CbzComicPageSource =
@@ -149,10 +205,19 @@ class CbzComicPageSource private constructor(
                         ?: throw IOException("No se pudo abrir el archivo")
                     input.use { src -> cacheFile.outputStream().use { dst -> src.copyTo(dst) } }
 
-                    if (isRarSignature(cacheFile) || title.lowercase().endsWith(".cbr") || title.lowercase().endsWith(".rar")) {
-                        openRar(cacheFile, archiveUri, title)
-                    } else {
-                        openZip(cacheFile, archiveUri, title)
+                    when (detectArchiveFormat(cacheFile)) {
+                        ArchiveFormat.ZIP -> openZip(cacheFile, archiveUri, title)
+                        ArchiveFormat.SEVEN_Z -> openSevenZ(cacheFile, archiveUri, title)
+                        ArchiveFormat.RAR4 -> openRar(cacheFile, archiveUri, title)
+                        ArchiveFormat.RAR5 -> throw IOException(
+                            "Este .CBR está comprimido con RAR5 (no soportado por librerías puras Java en Android). " +
+                                "Reempaquetalo como .CBZ (ZIP) o RAR4 para abrirlo."
+                        )
+                        ArchiveFormat.UNKNOWN -> {
+                            runCatching { openZip(cacheFile, archiveUri, title) }
+                                .recoverCatching { openRar(cacheFile, archiveUri, title) }
+                                .getOrElse { openSevenZ(cacheFile, archiveUri, title) }
+                        }
                     }
                 } catch (t: Throwable) {
                     cacheFile.delete()
@@ -195,6 +260,52 @@ class CbzComicPageSource private constructor(
             )
         }
 
+        private fun openSevenZ(cacheFile: File, archiveUri: Uri, title: String): CbzComicPageSource {
+            val images = mutableListOf<String>()
+            var comicInfoBytes: ByteArray? = null
+            SevenZFile.builder().setFile(cacheFile).get().use { sz ->
+                var entry = sz.nextEntry
+                while (entry != null) {
+                    if (!entry.isDirectory) {
+                        val name = entry.name
+                        val normalized = name.replace('\\', '/')
+                        val fileName = normalized.substringAfterLast('/')
+                        val lower = normalized.lowercase()
+                        when {
+                            fileName.equals("ComicInfo.xml", ignoreCase = true) -> {
+                                val bytes = ByteArray(entry.size.toInt())
+                                var offset = 0
+                                while (offset < bytes.size) {
+                                    val read = sz.read(bytes, offset, bytes.size - offset)
+                                    if (read <= 0) break
+                                    offset += read
+                                }
+                                comicInfoBytes = bytes
+                            }
+                            isIgnoredEntry(normalized) -> Unit
+                            IMAGE_EXT.any { lower.endsWith(it) } -> images.add(name)
+                        }
+                    }
+                    entry = sz.nextEntry
+                }
+            }
+            if (images.isEmpty()) {
+                throw IOException("El archivo 7Z/CB7 no contiene imágenes (JPG/PNG/WEBP)")
+            }
+
+            val direction = comicInfoBytes?.let { parseComicInfoDirection(it) } ?: ReadingDirection.LTR
+
+            synchronized(liveFiles) { liveFiles.add(cacheFile.name) }
+            return CbzComicPageSource(
+                title = title,
+                id = archiveUri.toString(),
+                cacheFile = cacheFile,
+                backend = ArchiveBackend.SevenZBackend(cacheFile),
+                imageEntries = images.sortedWith(NaturalOrderComparator),
+                defaultDirection = direction
+            )
+        }
+
         private fun openRar(cacheFile: File, archiveUri: Uri, title: String): CbzComicPageSource {
             val images = mutableListOf<String>()
             var comicInfoBytes: ByteArray? = null
@@ -221,7 +332,13 @@ class CbzComicPageSource private constructor(
                     }
                 }
             } catch (e: Exception) {
-                throw IOException("No se pudo leer el archivo CBR (${e.message ?: "formato RAR no soportado"})", e)
+                val msg = e.message.orEmpty()
+                val detail = if (msg.contains("rar5", ignoreCase = true) || msg.contains("v5", ignoreCase = true)) {
+                    "este CBR usa compresión RAR5 (reempaquetalo como CBZ/ZIP o RAR4)"
+                } else {
+                    msg.ifBlank { "archivo RAR dañado o cifrado" }
+                }
+                throw IOException("No se pudo leer el CBR: $detail", e)
             }
 
             if (images.isEmpty()) {
@@ -263,10 +380,7 @@ class CbzComicPageSource private constructor(
 }
 
 /**
- * Fuente de demostración integrada en la maqueta con 3 páginas sintetizadas:
- * - Página 0: Portada sin diálogos (un tap salta directo a la Página 1; pellizco libre habilitado).
- * - Página 1: Composición estilo cómic con viñeta superior + 3 viñetas inferiores y globos de diálogo.
- * - Página 2: Viñeta con dos globos pegados para probar la separación y el micro-zoom contorneado.
+ * Fuente de demostración integrada en la maqueta con 3 páginas sintetizadas.
  */
 class DemoSampleComicSource : ComicPageSource {
     override val title: String = "La Tiendita • Demo Interactiva"
@@ -309,11 +423,9 @@ class DemoSampleComicSource : ComicPageSource {
     private fun drawMultiPanelComicPage(canvas: Canvas, paint: Paint, w: Int, h: Int) {
         canvas.drawColor(Color.WHITE)
 
-        // Viñeta superior grande
         drawPanelBox(canvas, paint, 45f, 45f, w - 45f, 860f, Color.rgb(252, 232, 131))
         drawBubble(canvas, paint, 110f, 95f, 460f, 245f, "HUNTER ZOLOMON IS FINE.")
 
-        // 3 viñetas inferiores
         val top2 = 900f
         val bot2 = h - 45f
         drawPanelBox(canvas, paint, 45f, top2, 370f, bot2, Color.rgb(186, 225, 255))
@@ -392,7 +504,7 @@ class DemoSampleComicSource : ComicPageSource {
 }
 
 private object NaturalOrderComparator : Comparator<String> {
-    private val chunkRegex = Regex("(\\d+|\\D+)")
+    private val chunkRegex = Regex("(\d+|\D+)")
     override fun compare(a: String, b: String): Int {
         val chunksA = chunkRegex.findAll(a.lowercase()).map { it.value }.toList()
         val chunksB = chunkRegex.findAll(b.lowercase()).map { it.value }.toList()

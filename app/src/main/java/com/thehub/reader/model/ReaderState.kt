@@ -3,6 +3,7 @@ package com.thehub.reader.model
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.graphics.ImageBitmap
+import com.thehub.reader.render.HighResPatch
 
 enum class ReadingDirection { LTR, RTL }
 
@@ -90,6 +91,7 @@ data class PageReaderUiState(
     val pageIndex: Int = 0,
     val totalPages: Int = 1,
     val pageBitmap: ImageBitmap? = null,
+    val highResPatch: HighResPatch? = null,
     val isLoadingPage: Boolean = false,
     val direction: ReadingDirection = ReadingDirection.LTR,
     val steps: List<CameraStep> = listOf(CameraStep.FullPage),

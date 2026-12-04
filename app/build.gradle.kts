@@ -61,8 +61,11 @@ dependencies {
 
     // DocumentFile para abrir CBZ/CBR o carpetas via Storage Access Framework
     implementation("androidx.documentfile:documentfile:1.0.1")
-    // Soporte RAR / CBR (RAR4 y RAR5)
+    // Soporte RAR / CBR / 7Z / CB7
     implementation("com.github.junrar:junrar:7.5.5")
+    implementation("org.apache.commons:commons-compress:1.26.2")
+    implementation("org.tukaani:xz:1.9")
+    implementation("org.slf4j:slf4j-nop:2.0.13")
 
     // Opcional: TensorFlow Lite + ML Kit OCR offline listos para conectar modelo real
     implementation("org.tensorflow:tensorflow-lite:2.16.1")
