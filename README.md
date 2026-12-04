@@ -44,3 +44,7 @@ Contrato: entrada `[1,H,W,3]`; una salida `[1,4+C,N]` o `[1,N,4+C]`; clases en e
 - **Compilación:** se quitó un `val smooth` duplicado en `BubbleContourExtractor` (referenciaba `med`, que ya no existe).
 - **Globo agrandado dentro de pantalla:** escala (hasta 2.15x) y desplazamiento se calculan con el área visible real; ya no se corta en los bordes.
 - **Cámara guiada centrada:** viñeta y globo se centran siempre; fuera de la página se ve el fondo desenfocado.
+
+## Soporte CBR y recorte exacto al trazo de tinta (v4.8)
+- **Soporte `.CBR` y `.CBZ`:** lectura nativa de archivos RAR/RAR4/RAR5 (`.cbr`) mediante `junrar` y detección automática por firma mágica de archivo, manteniendo soporte para `ComicInfo.xml`.
+- **Recorte exacto por el borde negro:** crecimiento guiado por luminosidad sobre los píxeles oscuros conectados al interior blanco del globo + trazado de contorno perimetral (Moore-Neighbor + Douglas-Peucker) sin halos ni fondo circundante.

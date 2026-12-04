@@ -473,7 +473,7 @@ fun ComicPageWithBubbleContour(
                     buildPath = {
                         activeStep.normalizedPolygon.toContainerPath(
                             imageRect = imageRect,
-                            expandRatio = 0.055f
+                            expandRatio = 0.008f
                         )
                     }
                 )
@@ -494,7 +494,7 @@ fun ComicPageWithBubbleContour(
                                 )
                             }
                             is CameraStep.BubbleZoom -> {
-                                val p = step.normalizedPolygon.toContainerPath(imageRect, expandRatio = 0.02f)
+                                val p = step.normalizedPolygon.toContainerPath(imageRect, expandRatio = 0.005f)
                                 drawPath(
                                     path = p,
                                     color = Color(0xFFFFD54F),

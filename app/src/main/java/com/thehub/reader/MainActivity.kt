@@ -76,6 +76,10 @@ class MainActivity : ComponentActivity() {
                         cbzPickerLauncher.launch(
                             arrayOf(
                                 "application/vnd.comicbook+zip",
+                                "application/vnd.comicbook-rar",
+                                "application/x-cbr",
+                                "application/x-rar-compressed",
+                                "application/vnd.rar",
                                 "application/zip",
                                 "application/x-cbz",
                                 "*/*"

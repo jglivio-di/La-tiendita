@@ -59,8 +59,10 @@ dependencies {
     // Coroutines
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.8.1")
 
-    // DocumentFile para abrir CBZ/ZIP o carpetas via Storage Access Framework
+    // DocumentFile para abrir CBZ/CBR o carpetas via Storage Access Framework
     implementation("androidx.documentfile:documentfile:1.0.1")
+    // Soporte RAR / CBR (RAR4 y RAR5)
+    implementation("com.github.junrar:junrar:7.5.5")
 
     // Opcional: TensorFlow Lite + ML Kit OCR offline listos para conectar modelo real
     implementation("org.tensorflow:tensorflow-lite:2.16.1")

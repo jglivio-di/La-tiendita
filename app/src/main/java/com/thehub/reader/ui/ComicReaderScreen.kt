@@ -219,7 +219,7 @@ fun ComicReaderScreenContent(
                             verticalArrangement = Arrangement.spacedBy(8.dp)
                         ) {
                             FilledTonalButton(onClick = onOpenCbzClick) {
-                                Text("Abrir CBZ")
+                                Text("Abrir CBZ / CBR")
                             }
                             FilledTonalButton(onClick = onLoadDemoClick) {
                                 Text("Demo")

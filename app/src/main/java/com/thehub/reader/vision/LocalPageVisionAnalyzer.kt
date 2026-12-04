@@ -187,18 +187,20 @@ class LocalPageVisionAnalyzer(
 
 object BubbleContourExtractor {
 
-    private const val WORK_SIDE = 128         // mayor resolución para no perder el trazo negro fino
+    private const val WORK_SIDE = 220         // alta resolución para seguir el trazo de tinta con fidelidad
     private const val MAX_LEAK_BORDER = 0.45f // si la región toca más del 45% del borde, es fuga al fondo
-    private const val MIN_AREA = 0.20f        // región demasiado chica = no es el globo
+    private const val MIN_AREA = 0.14f        // región demasiado chica = no es el globo
 
     /**
-     * Contorno del globo por segmentación local (reemplaza el muestreo radial de afuera hacia adentro,
-     * que se pegaba a fondos claros y producía bordes dentados o desplazados):
-     *  1. Recorte del box (con 3% de margen) reducido a ~96 px.
-     *  2. Umbral relativo al blanco del propio globo (percentil 90 del centro).
-     *  3. Componente clara conectada que más cubre el centro; se rellenan los huecos (texto).
-     *  4. Polígono radial desde el centroide, con mediana para quitar colas finas.
-     * Si la región es dudosa (muy chica o se fuga al fondo) devuelve la elipse del box.
+     * Trazado exacto del contorno exterior de la línea negra del globo:
+     *  1. Recorta el box con margen del 10% a resolución de hasta 220 px.
+     *  2. Segmenta el interior claro del globo (componente conectada central) y rellena texto interno.
+     *  3. Absorbe ÚNICAMENTE los píxeles oscuros adyacentes al blanco del globo (la línea negra de tinta,
+     *     siguiendo la conectividad de píxeles oscuros dentro de una banda máxima de ~4 px desde el blanco),
+     *     sin invadir el fondo claro/oscuro exterior.
+     *  4. Extrae el contorno poligonal ordenado del perímetro exterior mediante rastreo de frontera
+     *     (Moore-Neighbor contour tracing) + simplificación Douglas-Peucker de tolerancia fina (0.65 px),
+     *     conservando concavidades, picos de grito y colas de diálogo con precisión sub-píxel.
      */
     fun extractOrganicContour(
         bitmap: Bitmap,
@@ -211,7 +213,7 @@ object BubbleContourExtractor {
 
         val boxW = (normalizedBox.right - normalizedBox.left) * bw
         val boxH = (normalizedBox.bottom - normalizedBox.top) * bh
-        val pad = (0.08f * max(boxW, boxH)).toInt()
+        val pad = (0.10f * max(boxW, boxH)).toInt()
         val left = ((normalizedBox.left * bw).toInt() - pad).coerceIn(0, bw - 1)
         val top = ((normalizedBox.top * bh).toInt() - pad).coerceIn(0, bh - 1)
         val right = ((normalizedBox.right * bw).toInt() + pad).coerceIn(left + 1, bw)
@@ -221,8 +223,8 @@ object BubbleContourExtractor {
         if (cw < 12 || ch < 12) return fallback
 
         val k = kotlin.math.min(1f, WORK_SIDE.toFloat() / max(cw, ch).toFloat())
-        val sw = max(8, (cw * k).toInt())
-        val sh = max(8, (ch * k).toInt())
+        val sw = max(12, (cw * k).toInt())
+        val sh = max(12, (ch * k).toInt())
         val n = sw * sh
 
         val px = IntArray(n)
@@ -234,22 +236,22 @@ object BubbleContourExtractor {
 
         val g = FloatArray(n) { pixelLuma(px[it]) }
 
-        // Umbral relativo al blanco del globo (percentil 90 del 60% central)
-        val cx0 = (sw * 0.2f).toInt(); val cx1 = (sw * 0.8f).toInt()
-        val cy0 = (sh * 0.2f).toInt(); val cy1 = (sh * 0.8f).toInt()
+        // 1. Umbral adaptativo respecto al blanco interior del globo (percentil 88 del centro)
+        val cx0 = (sw * 0.22f).toInt(); val cx1 = (sw * 0.78f).toInt()
+        val cy0 = (sh * 0.22f).toInt(); val cy1 = (sh * 0.78f).toInt()
         val center = ArrayList<Float>((cx1 - cx0) * (cy1 - cy0))
         for (y in cy0 until cy1) for (x in cx0 until cx1) center.add(g[y * sw + x])
         if (center.isEmpty()) return fallback
         center.sort()
-        val ref = center[(center.size * 0.9f).toInt().coerceAtMost(center.size - 1)]
-        val threshold = max(120f, ref - 45f)
-        val bright = BooleanArray(n) { g[it] >= threshold }
+        val whiteRef = center[(center.size * 0.88f).toInt().coerceAtMost(center.size - 1)]
+        val whiteThreshold = max(135f, whiteRef - 38f)
+        val bright = BooleanArray(n) { g[it] >= whiteThreshold }
 
-        // Componentes conectadas (4-vecinos); gana la que más cubre el 50% central
+        // 2. Componente conectada (4-vecinos) que más cubre el centro del globo
         val label = IntArray(n)
         val queue = IntArray(n)
-        val sx0 = (sw * 0.25f).toInt(); val sx1 = (sw * 0.75f).toInt()
-        val sy0 = (sh * 0.25f).toInt(); val sy1 = (sh * 0.75f).toInt()
+        val sx0 = (sw * 0.28f).toInt(); val sx1 = (sw * 0.72f).toInt()
+        val sy0 = (sh * 0.28f).toInt(); val sy1 = (sh * 0.72f).toInt()
         var bestLabel = 0
         var bestSeeds = 0
         var nextLabel = 0
@@ -278,7 +280,7 @@ object BubbleContourExtractor {
         }
         if (bestLabel == 0) return fallback
 
-        // Rellenar huecos (texto, ornamentos): lo no alcanzable desde el borde sin cruzar la región
+        // 3. Rellenar huecos internos (letras, signos, tramas)
         val outside = BooleanArray(n)
         var head = 0
         var tail = 0
@@ -301,15 +303,7 @@ object BubbleContourExtractor {
         }
 
         var area = 0
-        var sumX = 0f
-        var sumY = 0f
-        for (i in 0 until n) {
-            if (!outside[i]) {
-                area++
-                sumX += (i % sw)
-                sumY += (i / sw)
-            }
-        }
+        for (i in 0 until n) if (!outside[i]) area++
         if (area < MIN_AREA * n) return fallback
 
         var borderFilled = 0
@@ -323,73 +317,214 @@ object BubbleContourExtractor {
         }
         if (borderFilled > MAX_LEAK_BORDER * (2 * (sw + sh))) return fallback
 
-        // Dilatación morfológica (4 pasadas con 8-vecinos) para absorber todo el trazo negro
-        // exterior del globo y respetar su contorno dibujado completo.
-        var mask = BooleanArray(n) { !outside[it] }
-        repeat(4) {
-            val dilated = mask.copyOf()
-            for (y in 1 until sh - 1) {
-                val row = y * sw
-                for (x in 1 until sw - 1) {
-                    val idx = row + x
-                    if (mask[idx]) {
-                        dilated[idx - sw - 1] = true; dilated[idx - sw] = true; dilated[idx - sw + 1] = true
-                        dilated[idx - 1] = true;                                dilated[idx + 1] = true
-                        dilated[idx + sw - 1] = true; dilated[idx + sw] = true; dilated[idx + sw + 1] = true
-                    }
+        // 4. Absorber SOLO el trazo negro de tinta que rodea el blanco del globo.
+        // Hacemos crecer la máscara hacia píxeles oscuros (inkThreshold) conectados al borde blanco,
+        // limitado a un radio máximo de trazo (maxInkSteps) para no invadir fondos oscuros externos.
+        val inkThreshold = minOf(155f, whiteThreshold - 28f)
+        val mask = BooleanArray(n) { !outside[it] }
+        val dist = IntArray(n) { if (mask[it]) 0 else -1 }
+        head = 0
+        tail = 0
+        for (i in 0 until n) {
+            if (mask[i]) queue[tail++] = i
+        }
+        val maxInkSteps = max(3, (minOf(sw, sh) * 0.032f).toInt().coerceAtMost(6))
+        val dx8 = intArrayOf(-1, 0, 1, -1, 1, -1, 0, 1)
+        val dy8 = intArrayOf(-1, -1, -1, 0, 0, 1, 1, 1)
+
+        while (head < tail) {
+            val p = queue[head++]
+            val d = dist[p]
+            if (d >= maxInkSteps) continue
+            val x = p % sw
+            val y = p / sw
+            for (dir in 0 until 8) {
+                val nx = x + dx8[dir]
+                val ny = y + dy8[dir]
+                if (nx !in 1 until (sw - 1) || ny !in 1 until (sh - 1)) continue
+                val np = ny * sw + nx
+                if (dist[np] == -1 && g[np] < inkThreshold) {
+                    dist[np] = d + 1
+                    mask[np] = true
+                    queue[tail++] = np
                 }
             }
-            mask = dilated
         }
 
-        val cx = sumX / area
-        val cy = sumY / area
+        // Cierre morfológico suave (dilatar 1px y erosionar 1px) para alisar dientes de sierra del antialiasing
+        val closed = closeMask(mask, sw, sh)
 
-        // Polígono radial sobre la máscara dilatada (incluye el borde negro de tinta)
-        val radii = FloatArray(rayCount)
-        for (i in 0 until rayCount) {
-            val angle = 2.0 * PI * i / rayCount
-            val cosA = cos(angle).toFloat()
-            val sinA = sin(angle).toFloat()
-            var d = 0f
-            var gap = 0
-            var best = 0f
-            while (true) {
-                d += 0.5f
-                val x = (cx + cosA * d).toInt()
-                val y = (cy + sinA * d).toInt()
-                if (x < 0 || y < 0 || x >= sw || y >= sh) break
-                if (mask[y * sw + x]) {
-                    best = d
-                    gap = 0
-                } else {
-                    gap++
-                    if (gap > 3) break
-                }
-            }
-            radii[i] = best
-        }
+        // 5. Rastreo exacto de frontera exterior (Moore-Neighbor tracing)
+        val boundary = traceOuterBoundary(closed, sw, sh)
+        if (boundary.size < 6) return fallback
 
-        // Envolvente exterior local (máximo de vecinos + suavizado) para no encoger curvas hacia adentro
-        val outer = FloatArray(rayCount) { i ->
-            val prev = radii[(i - 1 + rayCount) % rayCount]
-            val curr = radii[i]
-            val next = radii[(i + 1) % rayCount]
-            max(curr, (prev + next) * 0.5f)
-        }
-        val smooth = FloatArray(rayCount) { i ->
-            (outer[(i - 1 + rayCount) % rayCount] + 2f * outer[i] + outer[(i + 1) % rayCount]) / 4f
-        }
+        // 6. Simplificación Douglas-Peucker cerrada para eliminar escalones de píxel y conservar forma exacta
+        val simplified = simplifyClosedPolygon(boundary, epsilon = 0.65f)
+        if (simplified.size < 4) return fallback
 
-        return (0 until rayCount).map { i ->
-            val angle = 2.0 * PI * i / rayCount
-            val sxp = cx + cos(angle).toFloat() * smooth[i]
-            val syp = cy + sin(angle).toFloat() * smooth[i]
+        return simplified.map { (pxCoord, pyCoord) ->
             RawPoint(
-                x = ((left + sxp / k) / bw).coerceIn(0f, 1f),
-                y = ((top + syp / k) / bh).coerceIn(0f, 1f)
+                x = ((left + (pxCoord + 0.5f) / k) / bw).coerceIn(0f, 1f),
+                y = ((top + (pyCoord + 0.5f) / k) / bh).coerceIn(0f, 1f)
             )
         }
+    }
+
+    private fun closeMask(src: BooleanArray, w: Int, h: Int): BooleanArray {
+        val dil = src.copyOf()
+        for (y in 1 until h - 1) {
+            val row = y * w
+            for (x in 1 until w - 1) {
+                val i = row + x
+                if (src[i]) {
+                    dil[i - w - 1] = true; dil[i - w] = true; dil[i - w + 1] = true
+                    dil[i - 1] = true;                        dil[i + 1] = true
+                    dil[i + w - 1] = true; dil[i + w] = true; dil[i + w + 1] = true
+                }
+            }
+        }
+        val ero = BooleanArray(src.size)
+        for (y in 1 until h - 1) {
+            val row = y * w
+            for (x in 1 until w - 1) {
+                val i = row + x
+                if (dil[i - w - 1] && dil[i - w] && dil[i - w + 1] &&
+                    dil[i - 1] && dil[i] && dil[i + 1] &&
+                    dil[i + w - 1] && dil[i + w] && dil[i + w + 1]
+                ) {
+                    ero[i] = true
+                }
+            }
+        }
+        return ero
+    }
+
+    /**
+     * Moore-Neighbor contour tracing en sentido horario sobre máscara binaria.
+     * Devuelve los puntos (x, y) del perímetro exterior exacto sin limitar a forma estrellada.
+     */
+    private fun traceOuterBoundary(mask: BooleanArray, w: Int, h: Int): List<Pair<Float, Float>> {
+        var startX = -1
+        var startY = -1
+        outer@ for (y in 1 until h - 1) {
+            val row = y * w
+            for (x in 1 until w - 1) {
+                if (mask[row + x]) {
+                    startX = x
+                    startY = y
+                    break@outer
+                }
+            }
+        }
+        if (startX == -1) return emptyList()
+
+        // 8 vecinos en orden horario empezando desde Oeste (W)
+        val nxOff = intArrayOf(-1, -1, 0, 1, 1, 1, 0, -1)
+        val nyOff = intArrayOf(0, -1, -1, -1, 0, 1, 1, 1)
+
+        val points = ArrayList<Pair<Float, Float>>(256)
+        var cx = startX
+        var cy = startY
+        var enterDir = 0 // venimos desde el Oeste (píxel vacío a la izquierda del primer píxel activo)
+        val maxSteps = w * h * 2
+        var steps = 0
+
+        while (steps++ < maxSteps) {
+            points.add(cx.toFloat() to cy.toFloat())
+            var foundNext = false
+            for (k in 0 until 8) {
+                val dir = (enterDir + k) % 8
+                val tx = cx + nxOff[dir]
+                val ty = cy + nyOff[dir]
+                if (tx in 0 until w && ty in 0 until h && mask[ty * w + tx]) {
+                    // Retroceder dirección para el siguiente píxel (vecino anterior en sentido horario)
+                    enterDir = (dir + 6) % 8
+                    cx = tx
+                    cy = ty
+                    foundNext = true
+                    break
+                }
+            }
+            if (!foundNext) break
+            if (cx == startX && cy == startY && points.size > 4) break
+        }
+        return points
+    }
+
+    private fun simplifyClosedPolygon(
+        pts: List<Pair<Float, Float>>,
+        epsilon: Float
+    ): List<Pair<Float, Float>> {
+        if (pts.size <= 6) return pts
+        // Dividir por los dos puntos más lejanos para aplicar Douglas-Peucker abierto en dos mitades
+        var idxA = 0
+        var idxB = pts.size / 2
+        var maxDistSq = -1f
+        val step = max(1, pts.size / 32)
+        for (i in pts.indices step step) {
+            for (j in i + 1 until pts.size step step) {
+                val dx = pts[i].first - pts[j].first
+                val dy = pts[i].second - pts[j].second
+                val d2 = dx * dx + dy * dy
+                if (d2 > maxDistSq) {
+                    maxDistSq = d2
+                    idxA = i
+                    idxB = j
+                }
+            }
+        }
+        if (idxA > idxB) {
+            val tmp = idxA; idxA = idxB; idxB = tmp
+        }
+        val arc1 = pts.subList(idxA, idxB + 1)
+        val arc2 = ArrayList<Pair<Float, Float>>(pts.size - (idxB - idxA) + 1).apply {
+            addAll(pts.subList(idxB, pts.size))
+            addAll(pts.subList(0, idxA + 1))
+        }
+        val s1 = rdpOpen(arc1, epsilon)
+        val s2 = rdpOpen(arc2, epsilon)
+        val merged = ArrayList<Pair<Float, Float>>(s1.size + s2.size)
+        merged.addAll(s1.dropLast(1))
+        merged.addAll(s2.dropLast(1))
+        return merged
+    }
+
+    private fun rdpOpen(pts: List<Pair<Float, Float>>, epsilon: Float): List<Pair<Float, Float>> {
+        if (pts.size < 3) return pts
+        var maxDist = 0f
+        var index = 0
+        val end = pts.size - 1
+        for (i in 1 until end) {
+            val d = perpendicularDistance(pts[i], pts[0], pts[end])
+            if (d > maxDist) {
+                maxDist = d
+                index = i
+            }
+        }
+        return if (maxDist > epsilon) {
+            val left = rdpOpen(pts.subList(0, index + 1), epsilon)
+            val right = rdpOpen(pts.subList(index, end + 1), epsilon)
+            left.dropLast(1) + right
+        } else {
+            listOf(pts[0], pts[end])
+        }
+    }
+
+    private fun perpendicularDistance(
+        p: Pair<Float, Float>,
+        a: Pair<Float, Float>,
+        b: Pair<Float, Float>
+    ): Float {
+        val dx = b.first - a.first
+        val dy = b.second - a.second
+        val lenSq = dx * dx + dy * dy
+        if (lenSq < 1e-6f) {
+            val px = p.first - a.first
+            val py = p.second - a.second
+            return kotlin.math.sqrt(px * px + py * py)
+        }
+        val num = kotlin.math.abs(dy * p.first - dx * p.second + b.first * a.second - b.second * a.first)
+        return num / kotlin.math.sqrt(lenSq)
     }
 
     private fun pixelLuma(color: Int): Float {
