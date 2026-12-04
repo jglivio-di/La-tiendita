@@ -504,7 +504,7 @@ class DemoSampleComicSource : ComicPageSource {
 }
 
 private object NaturalOrderComparator : Comparator<String> {
-    private val chunkRegex = Regex("(\d+|\D+)")
+    private val chunkRegex = Regex("""(\d+|\D+)""")
     override fun compare(a: String, b: String): Int {
         val chunksA = chunkRegex.findAll(a.lowercase()).map { it.value }.toList()
         val chunksB = chunkRegex.findAll(b.lowercase()).map { it.value }.toList()

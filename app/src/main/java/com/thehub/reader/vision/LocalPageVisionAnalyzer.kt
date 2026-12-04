@@ -147,7 +147,7 @@ class LocalPageVisionAnalyzer(
 
         if (width < 8 || height < 8) return null
 
-        val crop = Bitmap.createBitmap(bitmap, left = l, top = t, width = width, height = height)
+        val crop = Bitmap.createBitmap(bitmap, l, t, width, height)
         return try {
             engine.recognizeText(crop)?.trim()?.takeIf { hasMeaningfulGlyph(it) }
         } catch (e: CancellationException) {

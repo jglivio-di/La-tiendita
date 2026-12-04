@@ -168,11 +168,11 @@ class HighResRegionRenderer {
         rect: android.graphics.Rect,
         sampleSize: Int
     ): Bitmap? = runCatching {
-        val decoder = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+        val decoder = (if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
             BitmapRegionDecoder.newInstance(bytes, 0, bytes.size)
         } else {
             BitmapRegionDecoder.newInstance(ByteArrayInputStream(bytes), false)
-        }
+        }) ?: return@runCatching null
         try {
             val opts = BitmapFactory.Options().apply {
                 inSampleSize = max(1, sampleSize)
