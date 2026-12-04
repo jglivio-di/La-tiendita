@@ -1,21 +1,30 @@
 package com.thehub.reader.viewmodel
 
+import android.content.Context
+import android.util.LruCache
 import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
+import com.thehub.reader.library.ComicLibraryRepository
+import com.thehub.reader.model.AppScreen
 import com.thehub.reader.model.AutoPlaySpeed
 import com.thehub.reader.model.CameraStep
 import com.thehub.reader.model.DetectedBubble
 import com.thehub.reader.model.DetectedPanel
+import com.thehub.reader.model.LibraryComicEntry
 import com.thehub.reader.model.ManualCameraTransform
 import com.thehub.reader.model.PageReaderUiState
 import com.thehub.reader.model.ReaderMode
+import com.thehub.reader.model.ReaderSettings
 import com.thehub.reader.model.ReadingDirection
+import com.thehub.reader.model.ViewStyleMode
 import com.thehub.reader.prefs.ReaderPreferences
+import com.thehub.reader.render.DirectHighResRegionCapableSource
 import com.thehub.reader.render.HighResRegionCapableSource
 import com.thehub.reader.render.HighResRegionRenderer
 import com.thehub.reader.vision.ReadingOrderSorter
+import com.thehub.reader.vision.VisionDiskCache
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -29,14 +38,13 @@ import kotlinx.coroutines.withContext
 
 interface ComicPageSource {
     val title: String
-
-    /** Identificador estable del cómic (para recordar la página). Por defecto, el título. */
     val id: String get() = title
+    val fingerprint: String get() = id
+    val formatLabel: String get() = "CBZ"
     val pageCount: Int
     val defaultDirection: ReadingDirection
     suspend fun loadPageBitmap(pageIndex: Int): ImageBitmap
-
-    /** Libera recursos (archivos temporales, ZipFile). */
+    suspend fun loadThumbnailBitmap(pageIndex: Int, maxSidePx: Int = 260): ImageBitmap? = null
     fun close() {}
 }
 
@@ -50,61 +58,192 @@ interface PageVisionAnalyzer {
 class ReaderViewModel(
     initialSource: ComicPageSource,
     private val visionAnalyzer: PageVisionAnalyzer,
-    private val prefs: ReaderPreferences? = null
+    private val prefs: ReaderPreferences? = null,
+    private val libraryRepo: ComicLibraryRepository? = null,
+    private val visionDiskCache: VisionDiskCache? = null,
+    appContext: Context? = null
 ) : ViewModel() {
 
     private var pageSource: ComicPageSource = initialSource
-    private val regionRenderer = HighResRegionRenderer()
+    private val regionRenderer = HighResRegionRenderer(appContext)
+    private var activeUriString: String = ""
 
     private val _uiState = MutableStateFlow(
         PageReaderUiState(
+            activeScreen = AppScreen.LIBRARY,
             comicTitle = pageSource.title,
             totalPages = pageSource.pageCount,
-            direction = pageSource.defaultDirection
+            direction = pageSource.defaultDirection,
+            viewMode = prefs?.viewMode ?: ViewStyleMode.GUIDED,
+            settings = prefs?.loadSettings() ?: ReaderSettings()
         )
     )
     val uiState: StateFlow<PageReaderUiState> = _uiState.asStateFlow()
 
-    private val pageDetectionsCache = mutableMapOf<Int, Pair<List<DetectedPanel>, List<DetectedBubble>>>()
+    private val pageDetectionsCache = LruCache<Int, Pair<List<DetectedPanel>, List<DetectedBubble>>>(24)
     private val pageBitmapCache = mutableMapOf<Int, ImageBitmap>()
+    private val thumbnailCache = LruCache<Int, ImageBitmap>(16)
 
     private var loadJob: Job? = null
     private var openJob: Job? = null
     private var prefetchJob: Job? = null
     private var regionJob: Job? = null
+    private var previewJob: Job? = null
     private var resumeToAutoPlaySpeed: AutoPlaySpeed? = null
 
     init {
-        _uiState.update { it.copy(reduceMotion = prefs?.reduceMotion ?: false) }
-        loadPage(initialPageIndex = 0, startAtLastStep = false)
+        viewModelScope.launch {
+            val items = libraryRepo?.getAll().orEmpty()
+            _uiState.update { it.copy(libraryComics = items) }
+        }
     }
 
-    fun setComicSource(newSource: ComicPageSource) {
+    fun openDemoComic(demoSource: ComicPageSource) {
+        activeUriString = ""
+        setComicSource(demoSource, persistToLibrary = false)
+    }
+
+    fun openComic(
+        uriString: String = "",
+        loader: suspend (onProgress: (String) -> Unit) -> ComicPageSource
+    ) {
+        openJob?.cancel()
+        openJob = viewModelScope.launch {
+            _uiState.update {
+                it.copy(
+                    isOpeningComic = true,
+                    openingStatusText = "Preparando archivo...",
+                    errorMessage = null
+                )
+            }
+            try {
+                val source = loader { status ->
+                    _uiState.update { s -> s.copy(openingStatusText = status) }
+                }
+                activeUriString = uriString
+                setComicSource(source, persistToLibrary = uriString.isNotBlank())
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                _uiState.update {
+                    it.copy(
+                        isOpeningComic = false,
+                        openingStatusText = null,
+                        errorMessage = e.message ?: "No se pudo abrir el archivo"
+                    )
+                }
+            }
+        }
+    }
+
+    fun setComicSource(newSource: ComicPageSource, persistToLibrary: Boolean = false) {
         loadJob?.cancel()
         prefetchJob?.cancel()
         regionJob?.cancel()
-        pageDetectionsCache.clear()
+        previewJob?.cancel()
+        pageDetectionsCache.evictAll()
         pageBitmapCache.clear()
+        thumbnailCache.evictAll()
         regionRenderer.clear()
         resumeToAutoPlaySpeed = null
+
         val oldSource = pageSource
         pageSource = newSource
         if (oldSource !== newSource) oldSource.close()
 
-        _uiState.value = PageReaderUiState(
-            comicTitle = newSource.title,
-            totalPages = newSource.pageCount,
-            direction = newSource.defaultDirection,
-            reduceMotion = prefs?.reduceMotion ?: false
-        )
         val startPage = prefs?.lastPage(newSource.id, newSource.pageCount) ?: 0
+        val showHint = prefs?.hasSeenGestureHint == false
+        val savedSettings = prefs?.loadSettings() ?: _uiState.value.settings
+        val savedViewMode = prefs?.viewMode ?: _uiState.value.viewMode
+
+        _uiState.update {
+            it.copy(
+                activeScreen = AppScreen.READER,
+                isOpeningComic = false,
+                openingStatusText = null,
+                comicTitle = newSource.title,
+                pageIndex = startPage,
+                totalPages = newSource.pageCount,
+                pageBitmap = null,
+                highResPatch = null,
+                scrubberPreviewPage = null,
+                scrubberPreviewBitmap = null,
+                direction = newSource.defaultDirection,
+                viewMode = savedViewMode,
+                steps = listOf(CameraStep.FullPage),
+                currentStepIndex = 0,
+                mode = ReaderMode.Guided,
+                showHud = false,
+                showGestureHint = showHint,
+                errorMessage = null,
+                settings = savedSettings
+            )
+        }
+
+        if (persistToLibrary && libraryRepo != null && activeUriString.isNotBlank()) {
+            viewModelScope.launch {
+                val cover = newSource.loadThumbnailBitmap(0, 360)
+                    ?: runCatching { newSource.loadPageBitmap(0) }.getOrNull()
+                val updated = libraryRepo.upsertComic(
+                    id = newSource.id,
+                    uriString = activeUriString,
+                    title = newSource.title,
+                    totalPages = newSource.pageCount,
+                    lastPage = startPage,
+                    direction = newSource.defaultDirection,
+                    formatLabel = newSource.formatLabel,
+                    coverBitmap = cover
+                )
+                _uiState.update { it.copy(libraryComics = updated) }
+            }
+        }
+
         loadPage(initialPageIndex = startPage, startAtLastStep = false)
     }
 
-    /**
-     * Solicita el renderizado a resolución nativa 1:1 para una región normalizada [normalizedRect]
-     * de la página actual (usado al enfocar viñetas, agrandar globos o hacer pinch-to-zoom).
-     */
+    fun onBackToLibrary() {
+        loadJob?.cancel()
+        prefetchJob?.cancel()
+        regionJob?.cancel()
+        previewJob?.cancel()
+        pageBitmapCache.clear()
+        thumbnailCache.evictAll()
+        regionRenderer.clear()
+        _uiState.update {
+            it.copy(
+                activeScreen = AppScreen.LIBRARY,
+                pageBitmap = null,
+                highResPatch = null,
+                scrubberPreviewPage = null,
+                scrubberPreviewBitmap = null,
+                showHud = false,
+                mode = ReaderMode.Guided,
+                errorMessage = null
+            )
+        }
+        viewModelScope.launch {
+            val items = libraryRepo?.getAll().orEmpty()
+            _uiState.update { it.copy(libraryComics = items) }
+        }
+    }
+
+    fun onRemoveLibraryEntry(entry: LibraryComicEntry) {
+        viewModelScope.launch {
+            val updated = libraryRepo?.removeComic(entry.id).orEmpty()
+            visionDiskCache?.deleteComicCache(entry.id)
+            _uiState.update { it.copy(libraryComics = updated) }
+        }
+    }
+
+    fun onDismissError() {
+        _uiState.update { it.copy(errorMessage = null) }
+    }
+
+    fun onDismissGestureHint() {
+        prefs?.hasSeenGestureHint = true
+        _uiState.update { it.copy(showGestureHint = false) }
+    }
+
     fun onRequestHighResRegion(
         normalizedRect: Rect?,
         targetWidthPx: Int,
@@ -112,8 +251,9 @@ class ReaderViewModel(
         debounceMs: Long = 0L
     ) {
         regionJob?.cancel()
-        val hdSource = pageSource as? HighResRegionCapableSource
-        if (normalizedRect == null || hdSource == null) {
+        val supportsHd = pageSource is HighResRegionCapableSource ||
+            pageSource is DirectHighResRegionCapableSource
+        if (normalizedRect == null || !supportsHd) {
             if (_uiState.value.highResPatch != null) {
                 _uiState.update { it.copy(highResPatch = null) }
             }
@@ -127,7 +267,7 @@ class ReaderViewModel(
             val patch = regionRenderer.renderRegion(
                 sourceId = sourceId,
                 pageIndex = currentPage,
-                source = hdSource,
+                source = pageSource,
                 normalizedRect = normalizedRect,
                 targetWidthPx = targetWidthPx,
                 targetHeightPx = targetHeightPx
@@ -138,37 +278,86 @@ class ReaderViewModel(
         }
     }
 
-    /** Salto directo a una página desde el slider del HUD. */
+    fun onScrubberPreview(pageIndex: Int?) {
+        previewJob?.cancel()
+        if (pageIndex == null) {
+            _uiState.update { it.copy(scrubberPreviewPage = null, scrubberPreviewBitmap = null) }
+            return
+        }
+        val target = pageIndex.coerceIn(0, (pageSource.pageCount - 1).coerceAtLeast(0))
+        thumbnailCache.get(target)?.let { cached ->
+            _uiState.update { it.copy(scrubberPreviewPage = target, scrubberPreviewBitmap = cached) }
+            return
+        }
+        _uiState.update { it.copy(scrubberPreviewPage = target) }
+        previewJob = viewModelScope.launch {
+            delay(55L)
+            val thumb = pageSource.loadThumbnailBitmap(target, 220)
+                ?: pageBitmapCache[target]
+            if (thumb != null) {
+                thumbnailCache.put(target, thumb)
+            }
+            if (_uiState.value.scrubberPreviewPage == target) {
+                _uiState.update { it.copy(scrubberPreviewBitmap = thumb) }
+            }
+        }
+    }
+
     fun onJumpToPage(page: Int) {
         val target = page.coerceIn(0, (pageSource.pageCount - 1).coerceAtLeast(0))
+        _uiState.update { it.copy(scrubberPreviewPage = null, scrubberPreviewBitmap = null) }
         if (target != _uiState.value.pageIndex) {
             loadPage(initialPageIndex = target, startAtLastStep = false)
         }
     }
 
-    fun onToggleReduceMotion() {
-        val newValue = !_uiState.value.reduceMotion
-        prefs?.reduceMotion = newValue
-        _uiState.update { it.copy(reduceMotion = newValue) }
+    fun onCycleViewMode() {
+        val next = when (_uiState.value.viewMode) {
+            ViewStyleMode.GUIDED -> ViewStyleMode.PANELS_ONLY
+            ViewStyleMode.PANELS_ONLY -> ViewStyleMode.FULL_PAGE
+            ViewStyleMode.FULL_PAGE -> ViewStyleMode.GUIDED
+        }
+        onSetViewMode(next)
     }
 
-    fun openComic(loader: suspend () -> ComicPageSource) {
-        openJob?.cancel()
-        openJob = viewModelScope.launch {
-            _uiState.update { it.copy(isLoadingPage = true, errorMessage = null) }
-            try {
-                setComicSource(loader())
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Exception) {
+    fun onSetViewMode(newMode: ViewStyleMode) {
+        prefs?.viewMode = newMode
+        val state = _uiState.value
+        val cached = pageDetectionsCache.get(state.pageIndex)
+        if (cached != null) {
+            viewModelScope.launch(Dispatchers.Default) {
+                val layout = ReadingOrderSorter.sortPage(cached.first, cached.second, state.direction)
+                val rebuiltSteps = ReadingOrderSorter.buildCameraSteps(layout, newMode)
                 _uiState.update {
                     it.copy(
-                        isLoadingPage = false,
-                        errorMessage = e.message ?: "No se pudo abrir el archivo"
+                        viewMode = newMode,
+                        steps = rebuiltSteps,
+                        currentStepIndex = it.currentStepIndex.coerceIn(0, (rebuiltSteps.size - 1).coerceAtLeast(0))
                     )
                 }
             }
+        } else {
+            _uiState.update { it.copy(viewMode = newMode) }
         }
+    }
+
+    fun onUpdateSettings(transform: (ReaderSettings) -> ReaderSettings) {
+        val updated = transform(_uiState.value.settings)
+        prefs?.saveSettings(updated)
+        _uiState.update { state ->
+            val updatedMode = if (state.mode is ReaderMode.AutoPlay &&
+                updated.defaultAutoPlaySpeed != state.settings.defaultAutoPlaySpeed
+            ) {
+                state.mode.copy(speed = updated.defaultAutoPlaySpeed)
+            } else {
+                state.mode
+            }
+            state.copy(settings = updated, mode = updatedMode)
+        }
+    }
+
+    fun onToggleReduceMotion() {
+        onUpdateSettings { it.copy(reduceMotion = !it.reduceMotion) }
     }
 
     override fun onCleared() {
@@ -181,6 +370,13 @@ class ReaderViewModel(
     fun loadPage(initialPageIndex: Int, startAtLastStep: Boolean = false) {
         val targetPage = initialPageIndex.coerceIn(0, (pageSource.pageCount - 1).coerceAtLeast(0))
         prefs?.saveLastPage(pageSource.id, pageSource.pageCount, targetPage)
+        if (activeUriString.isNotBlank() && libraryRepo != null) {
+            viewModelScope.launch {
+                val updated = libraryRepo.updateProgress(pageSource.id, targetPage, _uiState.value.direction)
+                _uiState.update { it.copy(libraryComics = updated) }
+            }
+        }
+
         loadJob?.cancel()
         regionJob?.cancel()
         loadJob = viewModelScope.launch {
@@ -200,9 +396,10 @@ class ReaderViewModel(
                 val (panels, bubbles) = getOrAnalyzeDetections(targetPage, bitmap)
 
                 val currentDirection = _uiState.value.direction
+                val currentViewMode = _uiState.value.viewMode
                 val steps = withContext(Dispatchers.Default) {
                     val layout = ReadingOrderSorter.sortPage(panels, bubbles, currentDirection)
-                    ReadingOrderSorter.buildCameraSteps(layout)
+                    ReadingOrderSorter.buildCameraSteps(layout, currentViewMode)
                 }
 
                 val resolvedStepIndex = if (startAtLastStep) {
@@ -226,6 +423,8 @@ class ReaderViewModel(
             } catch (e: CancellationException) {
                 throw e
             } catch (e: OutOfMemoryError) {
+                pageBitmapCache.clear()
+                regionRenderer.clear()
                 _uiState.update {
                     it.copy(isLoadingPage = false, errorMessage = "Sin memoria al cargar la página ${targetPage + 1}")
                 }
@@ -278,8 +477,18 @@ class ReaderViewModel(
         }
     }
 
+    fun onSetHudVisible(visible: Boolean) {
+        _uiState.update {
+            it.copy(
+                showHud = visible,
+                scrubberPreviewPage = if (visible) it.scrubberPreviewPage else null,
+                scrubberPreviewBitmap = if (visible) it.scrubberPreviewBitmap else null
+            )
+        }
+    }
+
     fun onToggleHud() {
-        _uiState.update { it.copy(showHud = !it.showHud) }
+        onSetHudVisible(!_uiState.value.showHud)
     }
 
     fun onToggleDebugOverlay() {
@@ -294,11 +503,18 @@ class ReaderViewModel(
             ReadingDirection.LTR
         }
 
-        val cached = pageDetectionsCache[state.pageIndex]
+        if (activeUriString.isNotBlank() && libraryRepo != null) {
+            viewModelScope.launch {
+                val updated = libraryRepo.updateProgress(pageSource.id, state.pageIndex, newDirection)
+                _uiState.update { it.copy(libraryComics = updated) }
+            }
+        }
+
+        val cached = pageDetectionsCache.get(state.pageIndex)
         if (cached != null) {
             viewModelScope.launch(Dispatchers.Default) {
                 val layout = ReadingOrderSorter.sortPage(cached.first, cached.second, newDirection)
-                val reorderedSteps = ReadingOrderSorter.buildCameraSteps(layout)
+                val reorderedSteps = ReadingOrderSorter.buildCameraSteps(layout, state.viewMode)
                 _uiState.update {
                     it.copy(
                         direction = newDirection,
@@ -320,10 +536,10 @@ class ReaderViewModel(
                     state.copy(mode = ReaderMode.Guided)
                 }
                 is ReaderMode.Guided -> {
-                    state.copy(mode = ReaderMode.AutoPlay(speed = AutoPlaySpeed.NORMAL))
+                    state.copy(mode = ReaderMode.AutoPlay(speed = state.settings.defaultAutoPlaySpeed))
                 }
                 is ReaderMode.FreePinchPaused -> {
-                    val speed = resumeToAutoPlaySpeed ?: AutoPlaySpeed.NORMAL
+                    val speed = resumeToAutoPlaySpeed ?: state.settings.defaultAutoPlaySpeed
                     resumeToAutoPlaySpeed = null
                     state.copy(mode = ReaderMode.AutoPlay(speed = speed))
                 }
@@ -404,11 +620,21 @@ class ReaderViewModel(
         pageIndex: Int,
         bitmap: ImageBitmap
     ): Pair<List<DetectedPanel>, List<DetectedBubble>> {
-        pageDetectionsCache[pageIndex]?.let { return it }
+        pageDetectionsCache.get(pageIndex)?.let { return it }
+
+        val fp = pageSource.fingerprint
+        if (visionDiskCache != null) {
+            visionDiskCache.read(fp, pageIndex)?.let { diskHit ->
+                pageDetectionsCache.put(pageIndex, diskHit)
+                return diskHit
+            }
+        }
+
         val result = withContext(Dispatchers.Default) {
             visionAnalyzer.analyzePage(pageIndex, bitmap)
         }
-        pageDetectionsCache[pageIndex] = result
+        pageDetectionsCache.put(pageIndex, result)
+        visionDiskCache?.write(fp, pageIndex, result.first, result.second)
         return result
     }
 
@@ -419,6 +645,10 @@ class ReaderViewModel(
             try {
                 val nextBitmap = getOrLoadBitmap(nextPageIndex)
                 getOrAnalyzeDetections(nextPageIndex, nextBitmap)
+                val hdSource = pageSource as? HighResRegionCapableSource
+                if (hdSource != null) {
+                    regionRenderer.prewarmPage(pageSource.id, nextPageIndex, hdSource)
+                }
             } catch (e: CancellationException) {
                 throw e
             } catch (_: Exception) {

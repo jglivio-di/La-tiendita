@@ -1,7 +1,6 @@
 package com.thehub.reader.vision
 
 import android.graphics.Bitmap
-import android.graphics.Color as AndroidColor
 import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asAndroidBitmap
@@ -235,14 +234,21 @@ object BubbleContourExtractor {
 
         val g = FloatArray(n) { pixelLuma(px[it]) }
 
-        // 1. Blanco interior del globo (percentil 88 del centro)
+        // 1. Blanco interior del globo (percentil 88 del centro) usando FloatArray primitivo
         val cx0 = (sw * 0.24f).toInt(); val cx1 = (sw * 0.76f).toInt()
         val cy0 = (sh * 0.24f).toInt(); val cy1 = (sh * 0.76f).toInt()
-        val center = ArrayList<Float>((cx1 - cx0) * (cy1 - cy0))
-        for (y in cy0 until cy1) for (x in cx0 until cx1) center.add(g[y * sw + x])
-        if (center.isEmpty()) return fallback
-        center.sort()
-        val whiteRef = center[(center.size * 0.88f).toInt().coerceAtMost(center.size - 1)]
+        val centerCount = (cx1 - cx0).coerceAtLeast(0) * (cy1 - cy0).coerceAtLeast(0)
+        if (centerCount == 0) return fallback
+        val center = FloatArray(centerCount)
+        var cIdx = 0
+        for (y in cy0 until cy1) {
+            val rowOffset = y * sw
+            for (x in cx0 until cx1) {
+                center[cIdx++] = g[rowOffset + x]
+            }
+        }
+        java.util.Arrays.sort(center)
+        val whiteRef = center[(centerCount * 0.88f).toInt().coerceAtMost(centerCount - 1)]
         val whiteThreshold = max(145f, whiteRef - 32f)
         val bright = BooleanArray(n) { g[it] >= whiteThreshold }
 
@@ -354,7 +360,7 @@ object BubbleContourExtractor {
         // de la línea negra sin dejar halo gris/blanco alrededor.
         val closed = dilateOnce(closeMask(mask, sw, sh), sw, sh)
 
-        // 5. Rastreo exacto de frontera exterior (Moore-Neighbor tracing)
+        // 5. Rastreo exacto de frontera exterior (Moore-Neighbor tracing) sobre buffers primitivos
         val boundary = traceOuterBoundary(closed, sw, sh)
         if (boundary.size < 6) return fallback
 
@@ -362,11 +368,34 @@ object BubbleContourExtractor {
         val simplified = simplifyClosedPolygon(boundary, epsilon = 0.55f)
         if (simplified.size < 4) return fallback
 
-        return simplified.map { (pxCoord, pyCoord) ->
+        val invK = 1f / k
+        val invBw = 1f / bw
+        val invBh = 1f / bh
+        return List(simplified.size) { i ->
             RawPoint(
-                x = ((left + (pxCoord + 0.5f) / k) / bw).coerceIn(0f, 1f),
-                y = ((top + (pyCoord + 0.5f) / k) / bh).coerceIn(0f, 1f)
+                x = ((left + (simplified.x[i] + 0.5f) * invK) * invBw).coerceIn(0f, 1f),
+                y = ((top + (simplified.y[i] + 0.5f) * invK) * invBh).coerceIn(0f, 1f)
             )
+        }
+    }
+
+    private class FloatPointList(initialCapacity: Int = 256) {
+        var x = FloatArray(initialCapacity)
+            private set
+        var y = FloatArray(initialCapacity)
+            private set
+        var size = 0
+            private set
+
+        fun add(px: Float, py: Float) {
+            if (size == x.size) {
+                val nextCap = x.size * 2
+                x = x.copyOf(nextCap)
+                y = y.copyOf(nextCap)
+            }
+            x[size] = px
+            y[size] = py
+            size++
         }
     }
 
@@ -415,7 +444,7 @@ object BubbleContourExtractor {
         return ero
     }
 
-    private fun traceOuterBoundary(mask: BooleanArray, w: Int, h: Int): List<Pair<Float, Float>> {
+    private fun traceOuterBoundary(mask: BooleanArray, w: Int, h: Int): FloatPointList {
         var startX = -1
         var startY = -1
         outer@ for (y in 1 until h - 1) {
@@ -428,12 +457,12 @@ object BubbleContourExtractor {
                 }
             }
         }
-        if (startX == -1) return emptyList()
+        val points = FloatPointList(256)
+        if (startX == -1) return points
 
         val nxOff = intArrayOf(-1, -1, 0, 1, 1, 1, 0, -1)
         val nyOff = intArrayOf(0, -1, -1, -1, 0, 1, 1, 1)
 
-        val points = ArrayList<Pair<Float, Float>>(256)
         var cx = startX
         var cy = startY
         var enterDir = 0
@@ -441,7 +470,7 @@ object BubbleContourExtractor {
         var steps = 0
 
         while (steps++ < maxSteps) {
-            points.add(cx.toFloat() to cy.toFloat())
+            points.add(cx.toFloat(), cy.toFloat())
             var foundNext = false
             for (k in 0 until 8) {
                 val dir = (enterDir + k) % 8
@@ -462,18 +491,20 @@ object BubbleContourExtractor {
     }
 
     private fun simplifyClosedPolygon(
-        pts: List<Pair<Float, Float>>,
+        pts: FloatPointList,
         epsilon: Float
-    ): List<Pair<Float, Float>> {
+    ): FloatPointList {
         if (pts.size <= 6) return pts
         var idxA = 0
         var idxB = pts.size / 2
         var maxDistSq = -1f
         val step = max(1, pts.size / 32)
-        for (i in pts.indices step step) {
+        for (i in 0 until pts.size step step) {
+            val xi = pts.x[i]
+            val yi = pts.y[i]
             for (j in i + 1 until pts.size step step) {
-                val dx = pts[i].first - pts[j].first
-                val dy = pts[i].second - pts[j].second
+                val dx = xi - pts.x[j]
+                val dy = yi - pts.y[j]
                 val d2 = dx * dx + dy * dy
                 if (d2 > maxDistSq) {
                     maxDistSq = d2
@@ -485,61 +516,96 @@ object BubbleContourExtractor {
         if (idxA > idxB) {
             val tmp = idxA; idxA = idxB; idxB = tmp
         }
-        val arc1 = pts.subList(idxA, idxB + 1)
-        val arc2 = ArrayList<Pair<Float, Float>>(pts.size - (idxB - idxA) + 1).apply {
-            addAll(pts.subList(idxB, pts.size))
-            addAll(pts.subList(0, idxA + 1))
+
+        val arc1Len = idxB - idxA + 1
+        val arc1X = FloatArray(arc1Len)
+        val arc1Y = FloatArray(arc1Len)
+        System.arraycopy(pts.x, idxA, arc1X, 0, arc1Len)
+        System.arraycopy(pts.y, idxA, arc1Y, 0, arc1Len)
+
+        val tailLen = pts.size - idxB
+        val headLen = idxA + 1
+        val arc2Len = tailLen + headLen
+        val arc2X = FloatArray(arc2Len)
+        val arc2Y = FloatArray(arc2Len)
+        System.arraycopy(pts.x, idxB, arc2X, 0, tailLen)
+        System.arraycopy(pts.x, 0, arc2X, tailLen, headLen)
+        System.arraycopy(pts.y, idxB, arc2Y, 0, tailLen)
+        System.arraycopy(pts.y, 0, arc2Y, tailLen, headLen)
+
+        val keep1 = BooleanArray(arc1Len)
+        val keep2 = BooleanArray(arc2Len)
+        rdpMark(arc1X, arc1Y, 0, arc1Len - 1, epsilon, keep1)
+        rdpMark(arc2X, arc2Y, 0, arc2Len - 1, epsilon, keep2)
+
+        val merged = FloatPointList(64)
+        for (i in 0 until arc1Len - 1) {
+            if (keep1[i]) merged.add(arc1X[i], arc1Y[i])
         }
-        val s1 = rdpOpen(arc1, epsilon)
-        val s2 = rdpOpen(arc2, epsilon)
-        val merged = ArrayList<Pair<Float, Float>>(s1.size + s2.size)
-        merged.addAll(s1.dropLast(1))
-        merged.addAll(s2.dropLast(1))
+        for (i in 0 until arc2Len - 1) {
+            if (keep2[i]) merged.add(arc2X[i], arc2Y[i])
+        }
         return merged
     }
 
-    private fun rdpOpen(pts: List<Pair<Float, Float>>, epsilon: Float): List<Pair<Float, Float>> {
-        if (pts.size < 3) return pts
+    private fun rdpMark(
+        xs: FloatArray,
+        ys: FloatArray,
+        start: Int,
+        end: Int,
+        epsilon: Float,
+        keep: BooleanArray
+    ) {
+        if (end - start < 2) {
+            for (i in start..end) keep[i] = true
+            return
+        }
         var maxDist = 0f
-        var index = 0
-        val end = pts.size - 1
-        for (i in 1 until end) {
-            val d = perpendicularDistance(pts[i], pts[0], pts[end])
+        var index = start
+        val ax = xs[start]
+        val ay = ys[start]
+        val bx = xs[end]
+        val by = ys[end]
+        for (i in start + 1 until end) {
+            val d = perpendicularDistance(xs[i], ys[i], ax, ay, bx, by)
             if (d > maxDist) {
                 maxDist = d
                 index = i
             }
         }
-        return if (maxDist > epsilon) {
-            val left = rdpOpen(pts.subList(0, index + 1), epsilon)
-            val right = rdpOpen(pts.subList(index, end + 1), epsilon)
-            left.dropLast(1) + right
+        if (maxDist > epsilon) {
+            rdpMark(xs, ys, start, index, epsilon, keep)
+            rdpMark(xs, ys, index, end, epsilon, keep)
         } else {
-            listOf(pts[0], pts[end])
+            keep[start] = true
+            keep[end] = true
         }
     }
 
     private fun perpendicularDistance(
-        p: Pair<Float, Float>,
-        a: Pair<Float, Float>,
-        b: Pair<Float, Float>
+        px: Float,
+        py: Float,
+        ax: Float,
+        ay: Float,
+        bx: Float,
+        by: Float
     ): Float {
-        val dx = b.first - a.first
-        val dy = b.second - a.second
+        val dx = bx - ax
+        val dy = by - ay
         val lenSq = dx * dx + dy * dy
         if (lenSq < 1e-6f) {
-            val px = p.first - a.first
-            val py = p.second - a.second
-            return kotlin.math.sqrt(px * px + py * py)
+            val dxp = px - ax
+            val dyp = py - ay
+            return kotlin.math.sqrt(dxp * dxp + dyp * dyp)
         }
-        val num = kotlin.math.abs(dy * p.first - dx * p.second + b.first * a.second - b.second * a.first)
+        val num = kotlin.math.abs(dy * px - dx * py + bx * ay - by * ax)
         return num / kotlin.math.sqrt(lenSq)
     }
 
     private fun pixelLuma(color: Int): Float {
-        val r = AndroidColor.red(color)
-        val g = AndroidColor.green(color)
-        val b = AndroidColor.blue(color)
+        val r = (color ushr 16) and 0xFF
+        val g = (color ushr 8) and 0xFF
+        val b = color and 0xFF
         return 0.299f * r + 0.587f * g + 0.114f * b
     }
 

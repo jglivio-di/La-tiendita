@@ -9,6 +9,7 @@ import com.thehub.reader.model.OrderedBubble
 import com.thehub.reader.model.OrderedPageLayout
 import com.thehub.reader.model.RawPoint
 import com.thehub.reader.model.ReadingDirection
+import com.thehub.reader.model.ViewStyleMode
 import kotlin.math.max
 import kotlin.math.min
 
@@ -59,8 +60,13 @@ object ReadingOrderSorter {
         polygon = listOf(RawPoint(0f, 0f), RawPoint(1f, 0f), RawPoint(1f, 1f), RawPoint(0f, 1f))
     )
 
-    fun buildCameraSteps(layout: OrderedPageLayout): List<CameraStep> {
-        if (layout.panels.isEmpty()) return listOf(CameraStep.FullPage)
+    fun buildCameraSteps(
+        layout: OrderedPageLayout,
+        viewMode: ViewStyleMode = ViewStyleMode.GUIDED
+    ): List<CameraStep> {
+        if (viewMode == ViewStyleMode.FULL_PAGE || layout.panels.isEmpty()) {
+            return listOf(CameraStep.FullPage)
+        }
 
         val steps = mutableListOf<CameraStep>()
         var stepIndex = 0
@@ -81,19 +87,21 @@ object ReadingOrderSorter {
                 )
             }
 
-            for (orderedBubble in bubbles) {
-                val b = orderedBubble.bubble
-                stepIndex++
-                steps.add(
-                    CameraStep.BubbleZoom(
-                        index = stepIndex,
-                        panelId = panel.id,
-                        bubbleId = b.id,
-                        normalizedBounds = b.bounds,
-                        normalizedPolygon = b.polygon,
-                        ocrText = b.ocrText
+            if (viewMode == ViewStyleMode.GUIDED) {
+                for (orderedBubble in bubbles) {
+                    val b = orderedBubble.bubble
+                    stepIndex++
+                    steps.add(
+                        CameraStep.BubbleZoom(
+                            index = stepIndex,
+                            panelId = panel.id,
+                            bubbleId = b.id,
+                            normalizedBounds = b.bounds,
+                            normalizedPolygon = b.polygon,
+                            ocrText = b.ocrText
+                        )
                     )
-                )
+                }
             }
         }
         return steps

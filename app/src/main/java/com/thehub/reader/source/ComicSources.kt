@@ -5,14 +5,21 @@ import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Canvas
 import android.graphics.Color
+import android.graphics.Matrix
 import android.graphics.Paint
 import android.graphics.RectF
+import android.graphics.pdf.PdfRenderer
 import android.net.Uri
+import android.os.ParcelFileDescriptor
+import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
+import be.stef.rar.Unrar5j
 import com.github.junrar.Archive
 import com.github.junrar.rarfile.FileHeader
 import com.thehub.reader.model.ReadingDirection
+import com.thehub.reader.render.DirectHighResRegionCapableSource
+import com.thehub.reader.render.HighResPatch
 import com.thehub.reader.render.HighResRegionCapableSource
 import com.thehub.reader.viewmodel.ComicPageSource
 import kotlinx.coroutines.Dispatchers
@@ -23,19 +30,27 @@ import org.xmlpull.v1.XmlPullParserFactory
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import java.io.File
+import java.io.FileOutputStream
 import java.io.IOException
+import java.io.RandomAccessFile
+import java.security.MessageDigest
 import java.util.zip.ZipEntry
 import java.util.zip.ZipFile
+import kotlin.math.max
+import kotlin.math.min
+import kotlin.math.roundToInt
 
 /**
- * Lector unificado de .CBZ / .ZIP, .CBR / .RAR y .CB7 / .7Z locales (Storage Access Framework).
- * Detecta el formato real por firma mágica de bytes independientemente de la extensión del archivo
- * e implementa [HighResRegionCapableSource] para decodificar recortes en resolución nativa 1:1.
+ * Lector unificado de .CBZ / .ZIP, .CBR / .RAR (RAR4 y RAR5), .CB7 / .7Z y .PDF locales.
+ * Detecta el formato real por firma mágica de bytes independientemente de la extensión del archivo.
  */
 class CbzComicPageSource private constructor(
     override val title: String,
     override val id: String,
+    override val fingerprint: String,
+    override val formatLabel: String,
     private val cacheFile: File,
+    private val extractDir: File?,
     private val backend: ArchiveBackend,
     private val imageEntries: List<String>,
     override val defaultDirection: ReadingDirection
@@ -74,26 +89,11 @@ class CbzComicPageSource private constructor(
             override fun close() = Unit
         }
 
-        class SevenZBackend(private val sevenZFile: File) : ArchiveBackend {
-            private val lock = Any()
-            override fun readEntryBytes(name: String): ByteArray = synchronized(lock) {
-                SevenZFile.builder().setFile(sevenZFile).get().use { sz ->
-                    var entry = sz.nextEntry
-                    while (entry != null) {
-                        if (!entry.isDirectory && entry.name == name) {
-                            val bytes = ByteArray(entry.size.toInt())
-                            var offset = 0
-                            while (offset < bytes.size) {
-                                val read = sz.read(bytes, offset, bytes.size - offset)
-                                if (read <= 0) break
-                                offset += read
-                            }
-                            return@synchronized bytes
-                        }
-                        entry = sz.nextEntry
-                    }
-                }
-                throw IOException("Falta la entrada $name en el archivo 7Z/CB7")
+        class ExtractedDirBackend(private val rootDir: File) : ArchiveBackend {
+            override fun readEntryBytes(name: String): ByteArray {
+                val file = File(rootDir, name)
+                if (!file.exists()) throw IOException("Falta la página $name")
+                return file.readBytes()
             }
             override fun close() = Unit
         }
@@ -109,6 +109,12 @@ class CbzComicPageSource private constructor(
         }
 
     override suspend fun loadPageBitmap(pageIndex: Int): ImageBitmap =
+        decodeEntryBitmap(pageIndex, MAX_SIDE_PX)
+
+    override suspend fun loadThumbnailBitmap(pageIndex: Int, maxSidePx: Int): ImageBitmap? =
+        runCatching { decodeEntryBitmap(pageIndex, maxSidePx) }.getOrNull()
+
+    private suspend fun decodeEntryBitmap(pageIndex: Int, maxSidePx: Int): ImageBitmap =
         withContext(Dispatchers.IO) {
             val name = imageEntries.getOrNull(pageIndex)
                 ?: throw IOException("El archivo no tiene páginas de imagen")
@@ -121,7 +127,7 @@ class CbzComicPageSource private constructor(
             }
 
             var sample = 1
-            while (bounds.outWidth / sample > MAX_SIDE_PX || bounds.outHeight / sample > MAX_SIDE_PX) {
+            while (bounds.outWidth / sample > maxSidePx || bounds.outHeight / sample > maxSidePx) {
                 sample *= 2
             }
             val opts = BitmapFactory.Options().apply {
@@ -136,15 +142,17 @@ class CbzComicPageSource private constructor(
     override fun close() {
         backend.close()
         runCatching { cacheFile.delete() }
-        synchronized(liveFiles) { liveFiles.remove(cacheFile.name) }
+        runCatching { extractDir?.deleteRecursively() }
+        synchronized(liveFiles) {
+            liveFiles.remove(cacheFile.name)
+            extractDir?.let { liveFiles.remove(it.name) }
+        }
     }
 
     companion object {
         private const val MAX_SIDE_PX = 3000
         private val IMAGE_EXT = listOf(".jpg", ".jpeg", ".png", ".webp")
-
-        /** Copias en caché que siguen en uso (sobreviven a la rotación porque el ViewModel persiste). */
-        private val liveFiles = mutableSetOf<String>()
+        internal val liveFiles = mutableSetOf<String>()
 
         private fun isIgnoredEntry(rawPath: String): Boolean {
             val normalized = rawPath.replace('\\', '/')
@@ -155,12 +163,21 @@ class CbzComicPageSource private constructor(
                 fileName.startsWith(".")
         }
 
-        private enum class ArchiveFormat { ZIP, RAR4, RAR5, SEVEN_Z, UNKNOWN }
+        private enum class ArchiveFormat { ZIP, RAR4, RAR5, SEVEN_Z, PDF, UNKNOWN }
 
         private fun detectArchiveFormat(file: File): ArchiveFormat {
             if (!file.exists() || file.length() < 8) return ArchiveFormat.UNKNOWN
             val header = ByteArray(8)
             file.inputStream().use { if (it.read(header) < 8) return ArchiveFormat.UNKNOWN }
+            // PDF: %PDF- (25 50 44 46 2D)
+            if (header[0] == 0x25.toByte() &&
+                header[1] == 0x50.toByte() &&
+                header[2] == 0x44.toByte() &&
+                header[3] == 0x46.toByte() &&
+                header[4] == 0x2D.toByte()
+            ) {
+                return ArchiveFormat.PDF
+            }
             // ZIP / CBZ: PK (50 4B)
             if (header[0] == 0x50.toByte() && header[1] == 0x4B.toByte()) {
                 return ArchiveFormat.ZIP
@@ -192,40 +209,82 @@ class CbzComicPageSource private constructor(
             return ArchiveFormat.UNKNOWN
         }
 
-        suspend fun open(context: Context, archiveUri: Uri, title: String): CbzComicPageSource =
-            withContext(Dispatchers.IO) {
-                val dir = File(context.cacheDir, "reader").apply { mkdirs() }
-                synchronized(liveFiles) {
-                    dir.listFiles()?.filter { it.name !in liveFiles }?.forEach { it.delete() }
-                }
-                val cacheFile = File(dir, "comic_${System.nanoTime()}.archive")
-
-                try {
-                    val input = context.contentResolver.openInputStream(archiveUri)
-                        ?: throw IOException("No se pudo abrir el archivo")
-                    input.use { src -> cacheFile.outputStream().use { dst -> src.copyTo(dst) } }
-
-                    when (detectArchiveFormat(cacheFile)) {
-                        ArchiveFormat.ZIP -> openZip(cacheFile, archiveUri, title)
-                        ArchiveFormat.SEVEN_Z -> openSevenZ(cacheFile, archiveUri, title)
-                        ArchiveFormat.RAR4 -> openRar(cacheFile, archiveUri, title)
-                        ArchiveFormat.RAR5 -> throw IOException(
-                            "Este .CBR está comprimido con RAR5 (no soportado por librerías puras Java en Android). " +
-                                "Reempaquetalo como .CBZ (ZIP) o RAR4 para abrirlo."
-                        )
-                        ArchiveFormat.UNKNOWN -> {
-                            runCatching { openZip(cacheFile, archiveUri, title) }
-                                .recoverCatching { openRar(cacheFile, archiveUri, title) }
-                                .getOrElse { openSevenZ(cacheFile, archiveUri, title) }
-                        }
-                    }
-                } catch (t: Throwable) {
-                    cacheFile.delete()
-                    throw t
-                }
+        suspend fun open(
+            context: Context,
+            archiveUri: Uri,
+            title: String,
+            onProgress: ((String) -> Unit)? = null
+        ): ComicPageSource = withContext(Dispatchers.IO) {
+            val dir = File(context.cacheDir, "reader").apply { mkdirs() }
+            synchronized(liveFiles) {
+                dir.listFiles()?.filter { it.name !in liveFiles }?.forEach { it.deleteRecursively() }
             }
+            val stamp = System.nanoTime()
+            val cacheFile = File(dir, "comic_$stamp.archive")
 
-        private fun openZip(cacheFile: File, archiveUri: Uri, title: String): CbzComicPageSource {
+            try {
+                onProgress?.invoke("Copiando archivo local...")
+                val input = context.contentResolver.openInputStream(archiveUri)
+                    ?: throw IOException("No se pudo abrir el archivo")
+                input.use { src -> cacheFile.outputStream().use { dst -> src.copyTo(dst) } }
+
+                val fingerprint = computeFastFingerprint(cacheFile)
+                onProgress?.invoke("Indexando páginas...")
+
+                when (detectArchiveFormat(cacheFile)) {
+                    ArchiveFormat.PDF -> openPdf(cacheFile, archiveUri, title, fingerprint)
+                    ArchiveFormat.ZIP -> openZip(cacheFile, archiveUri, title, fingerprint)
+                    ArchiveFormat.SEVEN_Z -> openSevenZ(cacheFile, dir, stamp, archiveUri, title, fingerprint, onProgress)
+                    ArchiveFormat.RAR4 -> openRar4OrFallback(cacheFile, dir, stamp, archiveUri, title, fingerprint, onProgress)
+                    ArchiveFormat.RAR5 -> openRar5(cacheFile, dir, stamp, archiveUri, title, fingerprint, onProgress)
+                    ArchiveFormat.UNKNOWN -> {
+                        runCatching { openZip(cacheFile, archiveUri, title, fingerprint) }
+                            .recoverCatching { openRar4OrFallback(cacheFile, dir, stamp, archiveUri, title, fingerprint, onProgress) }
+                            .recoverCatching { openSevenZ(cacheFile, dir, stamp, archiveUri, title, fingerprint, onProgress) }
+                            .getOrElse { openPdf(cacheFile, archiveUri, title, fingerprint) }
+                    }
+                }
+            } catch (t: Throwable) {
+                cacheFile.delete()
+                throw t
+            }
+        }
+
+        private fun openPdf(
+            cacheFile: File,
+            archiveUri: Uri,
+            title: String,
+            fingerprint: String
+        ): ComicPageSource {
+            val pfd = ParcelFileDescriptor.open(cacheFile, ParcelFileDescriptor.MODE_READ_ONLY)
+            val renderer = try {
+                PdfRenderer(pfd)
+            } catch (e: Exception) {
+                runCatching { pfd.close() }
+                throw IOException("El archivo PDF está dañado o protegido con contraseña", e)
+            }
+            if (renderer.pageCount <= 0) {
+                renderer.close()
+                pfd.close()
+                throw IOException("El documento PDF no tiene páginas")
+            }
+            synchronized(liveFiles) { liveFiles.add(cacheFile.name) }
+            return PdfComicPageSource(
+                title = title,
+                id = archiveUri.toString(),
+                fingerprint = fingerprint,
+                cacheFile = cacheFile,
+                pfd = pfd,
+                renderer = renderer
+            )
+        }
+
+        private fun openZip(
+            cacheFile: File,
+            archiveUri: Uri,
+            title: String,
+            fingerprint: String
+        ): CbzComicPageSource {
             val zip = ZipFile(cacheFile)
             val images = mutableListOf<String>()
             var comicInfo: ZipEntry? = null
@@ -253,92 +312,145 @@ class CbzComicPageSource private constructor(
             return CbzComicPageSource(
                 title = title,
                 id = archiveUri.toString(),
+                fingerprint = fingerprint,
+                formatLabel = "CBZ",
                 cacheFile = cacheFile,
+                extractDir = null,
                 backend = ArchiveBackend.ZipBackend(zip),
                 imageEntries = images.sortedWith(NaturalOrderComparator),
                 defaultDirection = direction
             )
         }
 
-        private fun openSevenZ(cacheFile: File, archiveUri: Uri, title: String): CbzComicPageSource {
+        /**
+         * Descomprime el archivo .7z/.cb7 en una sola pasada secuencial a disco para que
+         * la navegación y el lookahead de páginas sean O(1) en lugar de reescanear en cada página.
+         */
+        private fun openSevenZ(
+            cacheFile: File,
+            parentDir: File,
+            stamp: Long,
+            archiveUri: Uri,
+            title: String,
+            fingerprint: String,
+            onProgress: ((String) -> Unit)?
+        ): CbzComicPageSource {
+            val extractDir = File(parentDir, "extract_7z_$stamp").apply { mkdirs() }
             val images = mutableListOf<String>()
             var comicInfoBytes: ByteArray? = null
-            SevenZFile.builder().setFile(cacheFile).get().use { sz ->
-                var entry = sz.nextEntry
-                while (entry != null) {
-                    if (!entry.isDirectory) {
-                        val name = entry.name
-                        val normalized = name.replace('\\', '/')
-                        val fileName = normalized.substringAfterLast('/')
-                        val lower = normalized.lowercase()
-                        when {
-                            fileName.equals("ComicInfo.xml", ignoreCase = true) -> {
-                                val bytes = ByteArray(entry.size.toInt())
-                                var offset = 0
-                                while (offset < bytes.size) {
-                                    val read = sz.read(bytes, offset, bytes.size - offset)
-                                    if (read <= 0) break
-                                    offset += read
-                                }
-                                comicInfoBytes = bytes
-                            }
-                            isIgnoredEntry(normalized) -> Unit
-                            IMAGE_EXT.any { lower.endsWith(it) } -> images.add(name)
-                        }
-                    }
-                    entry = sz.nextEntry
-                }
-            }
-            if (images.isEmpty()) {
-                throw IOException("El archivo 7Z/CB7 no contiene imágenes (JPG/PNG/WEBP)")
-            }
+            val buffer = ByteArray(16 * 1024)
 
-            val direction = comicInfoBytes?.let { parseComicInfoDirection(it) } ?: ReadingDirection.LTR
-
-            synchronized(liveFiles) { liveFiles.add(cacheFile.name) }
-            return CbzComicPageSource(
-                title = title,
-                id = archiveUri.toString(),
-                cacheFile = cacheFile,
-                backend = ArchiveBackend.SevenZBackend(cacheFile),
-                imageEntries = images.sortedWith(NaturalOrderComparator),
-                defaultDirection = direction
-            )
-        }
-
-        private fun openRar(cacheFile: File, archiveUri: Uri, title: String): CbzComicPageSource {
-            val images = mutableListOf<String>()
-            var comicInfoBytes: ByteArray? = null
             try {
-                Archive(cacheFile).use { archive ->
-                    var header: FileHeader? = archive.nextFileHeader()
-                    while (header != null) {
-                        if (!header.isDirectory) {
-                            val name = header.fileName
-                            val normalized = name.replace('\\', '/')
+                onProgress?.invoke("Extrayendo archivo CB7...")
+                SevenZFile.builder().setFile(cacheFile).get().use { sz ->
+                    var entry = sz.nextEntry
+                    while (entry != null) {
+                        if (!entry.isDirectory) {
+                            val rawName = entry.name
+                            val normalized = rawName.replace('\\', '/')
                             val fileName = normalized.substringAfterLast('/')
                             val lower = normalized.lowercase()
                             when {
                                 fileName.equals("ComicInfo.xml", ignoreCase = true) -> {
                                     val out = ByteArrayOutputStream()
-                                    archive.extractFile(header, out)
+                                    while (true) {
+                                        val read = sz.read(buffer)
+                                        if (read <= 0) break
+                                        out.write(buffer, 0, read)
+                                    }
                                     comicInfoBytes = out.toByteArray()
                                 }
                                 isIgnoredEntry(normalized) -> Unit
-                                IMAGE_EXT.any { lower.endsWith(it) } -> images.add(name)
+                                IMAGE_EXT.any { lower.endsWith(it) } -> {
+                                    val safeRel = sanitizeRelativePath(normalized, images.size)
+                                    val dst = File(extractDir, safeRel)
+                                    dst.parentFile?.mkdirs()
+                                    FileOutputStream(dst).use { fos ->
+                                        while (true) {
+                                            val read = sz.read(buffer)
+                                            if (read <= 0) break
+                                            fos.write(buffer, 0, read)
+                                        }
+                                    }
+                                    images.add(safeRel)
+                                }
                             }
                         }
-                        header = archive.nextFileHeader()
+                        entry = sz.nextEntry
                     }
                 }
             } catch (e: Exception) {
-                val msg = e.message.orEmpty()
-                val detail = if (msg.contains("rar5", ignoreCase = true) || msg.contains("v5", ignoreCase = true)) {
-                    "este CBR usa compresión RAR5 (reempaquetalo como CBZ/ZIP o RAR4)"
-                } else {
-                    msg.ifBlank { "archivo RAR dañado o cifrado" }
+                extractDir.deleteRecursively()
+                throw IOException("No se pudo leer el archivo 7Z/CB7: ${e.message ?: "error"}", e)
+            }
+
+            if (images.isEmpty()) {
+                extractDir.deleteRecursively()
+                throw IOException("El archivo 7Z/CB7 no contiene imágenes (JPG/PNG/WEBP)")
+            }
+
+            val direction = comicInfoBytes?.let { parseComicInfoDirection(it) } ?: ReadingDirection.LTR
+            synchronized(liveFiles) {
+                liveFiles.add(cacheFile.name)
+                liveFiles.add(extractDir.name)
+            }
+            return CbzComicPageSource(
+                title = title,
+                id = archiveUri.toString(),
+                fingerprint = fingerprint,
+                formatLabel = "CB7",
+                cacheFile = cacheFile,
+                extractDir = extractDir,
+                backend = ArchiveBackend.ExtractedDirBackend(extractDir),
+                imageEntries = images.sortedWith(NaturalOrderComparator),
+                defaultDirection = direction
+            )
+        }
+
+        private fun openRar4OrFallback(
+            cacheFile: File,
+            parentDir: File,
+            stamp: Long,
+            archiveUri: Uri,
+            title: String,
+            fingerprint: String,
+            onProgress: ((String) -> Unit)?
+        ): CbzComicPageSource {
+            return runCatching {
+                openRar4(cacheFile, archiveUri, title, fingerprint)
+            }.getOrElse {
+                openRar5(cacheFile, parentDir, stamp, archiveUri, title, fingerprint, onProgress)
+            }
+        }
+
+        private fun openRar4(
+            cacheFile: File,
+            archiveUri: Uri,
+            title: String,
+            fingerprint: String
+        ): CbzComicPageSource {
+            val images = mutableListOf<String>()
+            var comicInfoBytes: ByteArray? = null
+            Archive(cacheFile).use { archive ->
+                var header: FileHeader? = archive.nextFileHeader()
+                while (header != null) {
+                    if (!header.isDirectory) {
+                        val name = header.fileName
+                        val normalized = name.replace('\\', '/')
+                        val fileName = normalized.substringAfterLast('/')
+                        val lower = normalized.lowercase()
+                        when {
+                            fileName.equals("ComicInfo.xml", ignoreCase = true) -> {
+                                val out = ByteArrayOutputStream()
+                                archive.extractFile(header, out)
+                                comicInfoBytes = out.toByteArray()
+                            }
+                            isIgnoredEntry(normalized) -> Unit
+                            IMAGE_EXT.any { lower.endsWith(it) } -> images.add(name)
+                        }
+                    }
+                    header = archive.nextFileHeader()
                 }
-                throw IOException("No se pudo leer el CBR: $detail", e)
             }
 
             if (images.isEmpty()) {
@@ -346,17 +458,104 @@ class CbzComicPageSource private constructor(
             }
 
             val direction = comicInfoBytes?.let { parseComicInfoDirection(it) } ?: ReadingDirection.LTR
-
             synchronized(liveFiles) { liveFiles.add(cacheFile.name) }
             return CbzComicPageSource(
                 title = title,
                 id = archiveUri.toString(),
+                fingerprint = fingerprint,
+                formatLabel = "CBR",
                 cacheFile = cacheFile,
+                extractDir = null,
                 backend = ArchiveBackend.RarBackend(cacheFile),
                 imageEntries = images.sortedWith(NaturalOrderComparator),
                 defaultDirection = direction
             )
         }
+
+        private fun openRar5(
+            cacheFile: File,
+            parentDir: File,
+            stamp: Long,
+            archiveUri: Uri,
+            title: String,
+            fingerprint: String,
+            onProgress: ((String) -> Unit)?
+        ): CbzComicPageSource {
+            if (runCatching { Unrar5j.isEncrypted(cacheFile.absolutePath) }.getOrDefault(false)) {
+                throw IOException("Este archivo .CBR (RAR5) está protegido con contraseña.")
+            }
+
+            val extractDir = File(parentDir, "extract_rar5_$stamp").apply { mkdirs() }
+            try {
+                onProgress?.invoke("Extrayendo archivo CBR (RAR5)...")
+                Unrar5j.extract(cacheFile.absolutePath, extractDir.absolutePath, null)
+
+                val images = mutableListOf<String>()
+                var comicInfoFile: File? = null
+                extractDir.walkTopDown().filter { it.isFile }.forEach { file ->
+                    val rel = file.relativeTo(extractDir).path.replace('\\', '/')
+                    val fileName = file.name
+                    val lower = rel.lowercase()
+                    when {
+                        fileName.equals("ComicInfo.xml", ignoreCase = true) -> comicInfoFile = file
+                        isIgnoredEntry(rel) -> Unit
+                        IMAGE_EXT.any { lower.endsWith(it) } -> images.add(rel)
+                    }
+                }
+
+                if (images.isEmpty()) {
+                    extractDir.deleteRecursively()
+                    throw IOException("El archivo CBR no contiene imágenes (JPG/PNG/WEBP)")
+                }
+
+                val direction = comicInfoFile?.let { parseComicInfoDirection(it.readBytes()) }
+                    ?: ReadingDirection.LTR
+
+                synchronized(liveFiles) {
+                    liveFiles.add(cacheFile.name)
+                    liveFiles.add(extractDir.name)
+                }
+                return CbzComicPageSource(
+                    title = title,
+                    id = archiveUri.toString(),
+                    fingerprint = fingerprint,
+                    formatLabel = "CBR5",
+                    cacheFile = cacheFile,
+                    extractDir = extractDir,
+                    backend = ArchiveBackend.ExtractedDirBackend(extractDir),
+                    imageEntries = images.sortedWith(NaturalOrderComparator),
+                    defaultDirection = direction
+                )
+            } catch (e: Exception) {
+                extractDir.deleteRecursively()
+                throw IOException("No se pudo abrir el CBR (RAR5): ${e.message ?: "error"}", e)
+            }
+        }
+
+        private fun sanitizeRelativePath(normalized: String, index: Int): String {
+            val clean = normalized.trimStart('/')
+                .split('/')
+                .filter { it.isNotEmpty() && it != "." && it != ".." }
+                .joinToString("/")
+            return if (clean.isEmpty()) "page_$index.img" else clean
+        }
+
+        private fun computeFastFingerprint(file: File): String = runCatching {
+            val len = file.length()
+            val md = MessageDigest.getInstance("SHA-256")
+            md.update(len.toString().toByteArray())
+            val chunk = ByteArray(64 * 1024)
+            RandomAccessFile(file, "r").use { raf ->
+                val headRead = raf.read(chunk)
+                if (headRead > 0) md.update(chunk, 0, headRead)
+                if (len > chunk.size) {
+                    raf.seek(max(0L, len - chunk.size))
+                    val tailRead = raf.read(chunk)
+                    if (tailRead > 0) md.update(chunk, 0, tailRead)
+                }
+            }
+            md.digest().joinToString("") { "%02x".format(it) }.take(24)
+        }.getOrDefault("${file.length()}_${file.name}")
 
         private fun parseComicInfoDirection(xmlBytes: ByteArray): ReadingDirection =
             runCatching {
@@ -380,10 +579,107 @@ class CbzComicPageSource private constructor(
 }
 
 /**
+ * Fuente nativa de documentos PDF mediante `android.graphics.pdf.PdfRenderer` (offline, vectorial).
+ * Implementa [DirectHighResRegionCapableSource] para renderizar viñetas y globos a nitidez vectorial
+ * exacta sin pixelación.
+ */
+class PdfComicPageSource(
+    override val title: String,
+    override val id: String,
+    override val fingerprint: String,
+    private val cacheFile: File,
+    private val pfd: ParcelFileDescriptor,
+    private val renderer: PdfRenderer
+) : ComicPageSource, DirectHighResRegionCapableSource {
+
+    override val formatLabel: String = "PDF"
+    override val pageCount: Int = renderer.pageCount.coerceAtLeast(1)
+    override val defaultDirection: ReadingDirection = ReadingDirection.LTR
+    private val lock = Any()
+
+    override suspend fun loadPageBitmap(pageIndex: Int): ImageBitmap =
+        renderPageScaled(pageIndex, maxSidePx = 2200)
+
+    override suspend fun loadThumbnailBitmap(pageIndex: Int, maxSidePx: Int): ImageBitmap? =
+        runCatching { renderPageScaled(pageIndex, maxSidePx) }.getOrNull()
+
+    private suspend fun renderPageScaled(pageIndex: Int, maxSidePx: Int): ImageBitmap =
+        withContext(Dispatchers.IO) {
+            synchronized(lock) {
+                renderer.openPage(pageIndex.coerceIn(0, pageCount - 1)).use { page ->
+                    val scale = min(
+                        maxSidePx.toFloat() / page.width.coerceAtLeast(1),
+                        maxSidePx.toFloat() / page.height.coerceAtLeast(1)
+                    ).coerceIn(0.3f, 3.0f)
+                    val w = (page.width * scale).roundToInt().coerceAtLeast(1)
+                    val h = (page.height * scale).roundToInt().coerceAtLeast(1)
+                    val bmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+                    bmp.eraseColor(Color.WHITE)
+                    page.render(bmp, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
+                    bmp.asImageBitmap()
+                }
+            }
+        }
+
+    override suspend fun renderDirectRegion(
+        pageIndex: Int,
+        normalizedRect: Rect,
+        targetWidthPx: Int,
+        targetHeightPx: Int
+    ): HighResPatch? = withContext(Dispatchers.IO) {
+        synchronized(lock) {
+            runCatching {
+                renderer.openPage(pageIndex.coerceIn(0, pageCount - 1)).use { page ->
+                    val pw = page.width.toFloat().coerceAtLeast(1f)
+                    val ph = page.height.toFloat().coerceAtLeast(1f)
+                    val regionW = (normalizedRect.width * pw).coerceAtLeast(1f)
+                    val regionH = (normalizedRect.height * ph).coerceAtLeast(1f)
+
+                    val scale = min(
+                        targetWidthPx.toFloat() / regionW,
+                        targetHeightPx.toFloat() / regionH
+                    ).coerceIn(1f, 6f)
+
+                    val outW = (regionW * scale).roundToInt().coerceIn(32, 2600)
+                    val outH = (regionH * scale).roundToInt().coerceIn(32, 2600)
+                    val bmp = Bitmap.createBitmap(outW, outH, Bitmap.Config.ARGB_8888)
+                    bmp.eraseColor(Color.WHITE)
+
+                    val matrix = Matrix().apply {
+                        postTranslate(-normalizedRect.left * pw, -normalizedRect.top * ph)
+                        postScale(outW / regionW, outH / regionH)
+                    }
+                    page.render(bmp, null, matrix, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
+                    HighResPatch(
+                        pageIndex = pageIndex,
+                        normalizedRect = normalizedRect,
+                        bitmap = bmp.asImageBitmap()
+                    )
+                }
+            }.getOrNull()
+        }
+    }
+
+    override fun close() {
+        synchronized(lock) {
+            runCatching { renderer.close() }
+            runCatching { pfd.close() }
+        }
+        runCatching { cacheFile.delete() }
+        synchronized(CbzComicPageSource.liveFiles) {
+            CbzComicPageSource.liveFiles.remove(cacheFile.name)
+        }
+    }
+}
+
+/**
  * Fuente de demostración integrada en la maqueta con 3 páginas sintetizadas.
  */
 class DemoSampleComicSource : ComicPageSource {
     override val title: String = "La Tiendita • Demo Interactiva"
+    override val id: String = "demo_la_tiendita_v1"
+    override val fingerprint: String = "demo_la_tiendita_v1"
+    override val formatLabel: String = "DEMO"
     override val pageCount: Int = 3
     override val defaultDirection: ReadingDirection = ReadingDirection.LTR
 

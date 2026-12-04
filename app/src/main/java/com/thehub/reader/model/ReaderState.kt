@@ -7,6 +7,12 @@ import com.thehub.reader.render.HighResPatch
 
 enum class ReadingDirection { LTR, RTL }
 
+enum class ViewStyleMode(val label: String) {
+    GUIDED("Guiado"),
+    PANELS_ONLY("Viñetas"),
+    FULL_PAGE("Página")
+}
+
 enum class AutoPlaySpeed(val multiplier: Float, val label: String) {
     SLOW(0.75f, "0.75x"),
     NORMAL(1.0f, "1.0x"),
@@ -17,6 +23,33 @@ enum class AutoPlaySpeed(val multiplier: Float, val label: String) {
         NORMAL -> FAST
         FAST -> SLOW
     }
+}
+
+data class ReaderSettings(
+    val dimIntensity: Float = 0.45f,
+    val blurRadiusDp: Float = 9f,
+    val defaultAutoPlaySpeed: AutoPlaySpeed = AutoPlaySpeed.NORMAL,
+    val bubbleMaxZoom: Float = 2.15f,
+    /** Valor < 0f usa el brillo automático/del sistema; 0.05f..1.0f fija brillo propio del lector. */
+    val readerBrightness: Float = -1f,
+    val reduceMotion: Boolean = false
+)
+
+enum class AppScreen { LIBRARY, READER }
+
+data class LibraryComicEntry(
+    val id: String,
+    val uriString: String,
+    val title: String,
+    val coverPath: String?,
+    val totalPages: Int,
+    val lastPage: Int,
+    val lastReadAt: Long,
+    val direction: ReadingDirection,
+    val formatLabel: String = "CBZ"
+) {
+    val progressFraction: Float
+        get() = if (totalPages <= 1) 1f else ((lastPage + 1).toFloat() / totalPages.toFloat()).coerceIn(0f, 1f)
 }
 
 data class RawPoint(val x: Float, val y: Float)
@@ -87,21 +120,32 @@ sealed interface ReaderMode {
 }
 
 data class PageReaderUiState(
+    val activeScreen: AppScreen = AppScreen.LIBRARY,
+    val libraryComics: List<LibraryComicEntry> = emptyList(),
+    val isOpeningComic: Boolean = false,
+    val openingStatusText: String? = null,
     val comicTitle: String = "",
     val pageIndex: Int = 0,
     val totalPages: Int = 1,
     val pageBitmap: ImageBitmap? = null,
     val highResPatch: HighResPatch? = null,
+    val scrubberPreviewPage: Int? = null,
+    val scrubberPreviewBitmap: ImageBitmap? = null,
     val isLoadingPage: Boolean = false,
     val direction: ReadingDirection = ReadingDirection.LTR,
+    val viewMode: ViewStyleMode = ViewStyleMode.GUIDED,
     val steps: List<CameraStep> = listOf(CameraStep.FullPage),
     val currentStepIndex: Int = 0,
     val mode: ReaderMode = ReaderMode.Guided,
     val showHud: Boolean = false,
     val showDebugOverlay: Boolean = false,
+    val showGestureHint: Boolean = false,
     val errorMessage: String? = null,
-    val reduceMotion: Boolean = false
+    val settings: ReaderSettings = ReaderSettings()
 ) {
+    val reduceMotion: Boolean
+        get() = settings.reduceMotion
+
     val currentStep: CameraStep
         get() = steps.getOrElse(currentStepIndex) { CameraStep.FullPage }
 

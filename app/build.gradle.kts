@@ -12,8 +12,19 @@ android {
         applicationId = "com.thehub.reader"
         minSdk = 26
         targetSdk = 35
-        versionCode = 1
-        versionName = "0.1.0-prototype"
+        versionCode = 2
+        versionName = "6.0.0"
+    }
+
+    buildTypes {
+        release {
+            isMinifyEnabled = true
+            isShrinkResources = true
+            proguardFiles(
+                getDefaultProguardFile("proguard-android-optimize.txt"),
+                "proguard-rules.pro"
+            )
+        }
     }
 
     buildFeatures {
@@ -37,6 +48,7 @@ android {
     packaging {
         resources {
             excludes += "/META-INF/{AL2.0,LGPL2.1}"
+            excludes += "/META-INF/DEPENDENCIES"
         }
     }
 }
@@ -59,18 +71,18 @@ dependencies {
     // Coroutines
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.8.1")
 
-    // DocumentFile para abrir CBZ/CBR o carpetas via Storage Access Framework
+    // DocumentFile para abrir CBZ/CBR/CB7/PDF via Storage Access Framework
     implementation("androidx.documentfile:documentfile:1.0.1")
-    // Soporte RAR / CBR / 7Z / CB7
+    // Soporte RAR4, RAR5 y 7Z / CB7
     implementation("com.github.junrar:junrar:7.5.5")
+    implementation("io.github.realburst:unrar5j:2.0.3")
     implementation("org.apache.commons:commons-compress:1.26.2")
     implementation("org.tukaani:xz:1.9")
     implementation("org.slf4j:slf4j-nop:2.0.13")
 
-    // Opcional: TensorFlow Lite + ML Kit OCR offline listos para conectar modelo real
+    // TensorFlow Lite + ML Kit OCR offline
     implementation("org.tensorflow:tensorflow-lite:2.16.1")
     implementation("com.google.mlkit:text-recognition:16.0.1")
-    // Task.await() para usar ML Kit con corrutinas
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-play-services:1.8.1")
 
     debugImplementation("androidx.compose.ui:ui-tooling")
