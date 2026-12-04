@@ -54,7 +54,7 @@ Contrato: entrada `[1,H,W,3]`; una salida `[1,4+C,N]` o `[1,N,4+C]`; clases en e
 - **Detección RAR4 / RAR5:** identifica por cabecera si el `.cbr` es RAR4 (soportado) o RAR5 (mostrando aviso claro en pantalla).
 - **Recorte exacto sin halo exterior:** `expandRatio = 0.0f`, crecimiento de tinta en 4 vecinos (`maxInkSteps <= 4`) y margen acotado para evitar fugas hacia calles blancas o globos adyacentes.
 
-## Renderizado HD bajo demanda + Soporte CBR/CBZ/7Z + Contorno limpio (v5.0)
-- **Motor `HighResRegionRenderer` (`BitmapRegionDecoder`):** al enfocar una viñeta, agrandar un globo o pellizcar libremente (`> 1.15x`), decodifica la región exacta directamente desde los bytes originales (JPG/PNG/WEBP) a resolución nativa 1:1 con `FilterQuality.High` y caché LRU, eliminando el pixelado por zoom.
-- **Compatibilidad ampliada de archivos:** selector universal (`*/*` + `OpenableColumns.DISPLAY_NAME`) y detección por cabecera para `.cbz`/`.zip`, `.cbr`/`.rar` (RAR4) y `.cb7`/`.7z`, más diagnóstico claro si un `.cbr` fue empaquetado con RAR5.
-- **Trazado de globos y cartelas mejorado:** apertura morfológica para eliminar pelusas externas, detección de cartelas rectangulares con trama gris y umbral conservador en `BubbleSplitter` para no partir globos dobles en "8".
+## Renderizado HD bajo demanda + Recorte orgánico v4.9 + Soporte CBZ/CBR/7Z (v5.2)
+- **Recorte orgánico de precisión (base v4.9):** mantiene intacto el trazado Moore-Neighbor con cierre morfológico + dilatación exterior de 1 px (`epsilon = 0.55f`, `expandRatio = 0.0f`) y la separación de globos adosados de `BubbleSplitter`.
+- **Motor `HighResRegionRenderer` (`BitmapRegionDecoder`):** al enfocar una viñeta, agrandar un globo o pellizcar libremente (`> 1.15x`), decodifica la región visible directamente desde los bytes originales (JPG/PNG/WEBP) a resolución nativa 1:1 con `FilterQuality.High` y caché LRU de doble nivel, evitando que las viñetas o textos se pixelen al hacer zoom.
+- **Compatibilidad ampliada de archivos locales:** selector universal (`*/*` + `OpenableColumns.DISPLAY_NAME`) y detección por firma mágica de bytes para `.cbz`/`.zip`, `.cbr`/`.rar` (RAR4) y `.cb7`/`.7z`, con aviso claro si un `.cbr` fue empaquetado con compresión RAR5.

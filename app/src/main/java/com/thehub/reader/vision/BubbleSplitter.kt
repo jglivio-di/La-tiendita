@@ -11,7 +11,7 @@ object BubbleSplitter {
         bubble: DetectedBubble,
         minSubWidthRatio: Float = 0.22f,
         minSubHeightRatio: Float = 0.22f,
-        narrowRatioThreshold: Float = 0.42f
+        narrowRatioThreshold: Float = 0.58f
     ): List<DetectedBubble> {
         val rect = bubble.bounds
         if (rect.width <= 0f || rect.height <= 0f) return listOf(bubble)
@@ -23,7 +23,7 @@ object BubbleSplitter {
             }
         }
 
-        if (rect.height >= rect.width * 1.15f) {
+        if (rect.height >= rect.width * 0.65f) {
             val horizontalCut = findBestHorizontalSplit(bubble, minSubHeightRatio, narrowRatioThreshold)
             if (horizontalCut != null) {
                 return createSplitBubbles(bubble, horizontalCut.first, horizontal = true)
