@@ -167,7 +167,7 @@ class CbzComicPageSource private constructor(
  * - Página 2: Viñeta con dos globos pegados para probar la separación y el micro-zoom contorneado.
  */
 class DemoSampleComicSource : ComicPageSource {
-    override val title: String = "The Hub • Demo Interactiva"
+    override val title: String = "La Tiendita • Demo Interactiva"
     override val pageCount: Int = 3
     override val defaultDirection: ReadingDirection = ReadingDirection.LTR
 
@@ -195,7 +195,7 @@ class DemoSampleComicSource : ComicPageSource {
         paint.textAlign = Paint.Align.CENTER
         paint.textSize = 110f
         paint.isFakeBoldText = true
-        canvas.drawText("THE HUB", w * 0.5f, h * 0.22f, paint)
+        canvas.drawText("LA TIENDITA", w * 0.5f, h * 0.22f, paint)
 
         paint.color = Color.WHITE
         paint.textSize = 42f

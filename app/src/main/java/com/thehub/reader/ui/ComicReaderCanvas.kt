@@ -150,7 +150,9 @@ fun computeCenteredCameraTransform(
     )
 
     // Sin esto, un globo cerca del borde deja bandas negras fuera de la página.
-    return safeZoom to clampCameraOffset(pan, safeZoom, containerSize, imageRect, anchor = null)
+    // Con el efecto popup el objetivo va siempre centrado; lo que queda fuera de la página
+    // se ve desenfocado/oscuro. (El límite a los bordes se conserva solo para el zoom libre.)
+    return safeZoom to pan
 }
 
 @Composable
@@ -200,6 +202,9 @@ fun ComicReaderCanvas(
     }
 
     val isPausedByPinch = state.mode is ReaderMode.FreePinchPaused
+
+    // Zona realmente visible, en coordenadas de layout, con la cámara objetivo del paso actual.
+    // Sirve para que el globo agrandado nunca se salga de la pantalla.
 
     val (guidedScale, guidedOffset) = remember(containerSize, imageRect, state.steps, state.currentStep) {
         when (val step = state.currentStep) {
@@ -253,6 +258,18 @@ fun ComicReaderCanvas(
 
     val activeScale = if (isPausedByPinch) manualScale else animatedScale
     val activeOffset = if (isPausedByPinch) manualPan else animatedOffset
+
+    val viewport = remember(containerSize, guidedScale, guidedOffset) {
+        val cx = containerSize.width / 2f
+        val cy = containerSize.height / 2f
+        val z = guidedScale.coerceAtLeast(0.01f)
+        Rect(
+            left = cx + (0f - cx - guidedOffset.x) / z,
+            top = cy + (0f - cy - guidedOffset.y) / z,
+            right = cx + (containerSize.width - cx - guidedOffset.x) / z,
+            bottom = cy + (containerSize.height - cy - guidedOffset.y) / z
+        )
+    }
 
     // Estados "siempre actuales" para el detector de gestos. El pointerInput se crea UNA vez
     // (key = Unit) y lee estos valores, así un cambio de modo NO cancela el gesto en curso.
@@ -310,6 +327,7 @@ fun ComicReaderCanvas(
             steps = state.steps,
             activeStep = state.currentStep,
             isFocusActive = !isPausedByPinch,
+            viewport = viewport,
             reduceMotion = state.reduceMotion,
             showDebugOverlay = state.showDebugOverlay
         )
@@ -330,6 +348,7 @@ fun ComicPageWithBubbleContour(
     steps: List<CameraStep>,
     activeStep: CameraStep,
     isFocusActive: Boolean,
+    viewport: Rect,
     reduceMotion: Boolean,
     showDebugOverlay: Boolean,
     modifier: Modifier = Modifier
@@ -422,15 +441,31 @@ fun ComicPageWithBubbleContour(
             // 3) Globo nítido que se agranda sobre la viñeta sin contornos blancos
             if (focusAmount > 0.01f && activeStep is CameraStep.BubbleZoom) {
                 val bubbleRect = activeStep.normalizedBounds.toContainerRect(imageRect)
-                val panelRect = (panelBounds ?: Rect(0f, 0f, 1f, 1f)).toContainerRect(imageRect)
-                // Escala objetivo adaptativa: agranda globos chicos/medianos sin desbordar la viñeta
-                val maxFitScaleX = (panelRect.width * 0.86f) / bubbleRect.width.coerceAtLeast(1f)
-                val maxFitScaleY = (panelRect.height * 0.82f) / bubbleRect.height.coerceAtLeast(1f)
-                val bubbleTargetScale = min(1.42f, min(maxFitScaleX, maxFitScaleY)).coerceIn(1.12f, 1.42f)
+                // La cámara NO se mueve: el globo se agranda sobre la viñeta. La escala y el
+                // desplazamiento salen del área visible (viewport), así nunca se corta en el borde.
+                val margin = 0.05f * min(viewport.width, viewport.height)
+                val inset = Rect(
+                    viewport.left + margin, viewport.top + margin,
+                    viewport.right - margin, viewport.bottom - margin
+                )
+                val bw = bubbleRect.width.coerceAtLeast(1f)
+                val bh = bubbleRect.height.coerceAtLeast(1f)
+                val bubbleTargetScale =
+                    min(2.15f, min(inset.width / bw, inset.height / bh)).coerceAtLeast(1f)
+                val halfW = bw * bubbleTargetScale / 2f
+                val halfH = bh * bubbleTargetScale / 2f
+                val targetCx = if (inset.width >= 2f * halfW) {
+                    bubbleRect.center.x.coerceIn(inset.left + halfW, inset.right - halfW)
+                } else inset.center.x
+                val targetCy = if (inset.height >= 2f * halfH) {
+                    bubbleRect.center.y.coerceIn(inset.top + halfH, inset.bottom - halfH)
+                } else inset.center.y
+                val bubbleShift = Offset(targetCx - bubbleRect.center.x, targetCy - bubbleRect.center.y)
 
                 PopupRegion(
                     pageBitmap = pageBitmap,
                     targetScale = bubbleTargetScale,
+                    translation = bubbleShift,
                     animProgress = bubblePop.value,
                     amount = focusAmount,
                     origin = bubbleRect.center,
@@ -438,7 +473,7 @@ fun ComicPageWithBubbleContour(
                     buildPath = {
                         activeStep.normalizedPolygon.toContainerPath(
                             imageRect = imageRect,
-                            expandRatio = 0.03f
+                            expandRatio = 0.055f
                         )
                     }
                 )
@@ -487,7 +522,8 @@ private fun PopupRegion(
     amount: Float,
     origin: Offset,
     dimInside: Float,
-    buildPath: DrawScope.() -> Path
+    buildPath: DrawScope.() -> Path,
+    translation: Offset = Offset.Zero
 ) {
     val currentScale = 1f + (targetScale - 1f) * animProgress
     Box(
@@ -496,6 +532,8 @@ private fun PopupRegion(
             .graphicsLayer {
                 scaleX = currentScale
                 scaleY = currentScale
+                translationX = translation.x * animProgress
+                translationY = translation.y * animProgress
                 alpha = amount.coerceIn(0f, 1f)
                 transformOrigin = TransformOrigin(
                     pivotFractionX = if (size.width > 0f) origin.x / size.width else 0.5f,

@@ -12,5 +12,5 @@ dependencyResolutionManagement {
         mavenCentral()
     }
 }
-rootProject.name = "TheHubPrototype"
+rootProject.name = "LaTiendita"
 include(":app")

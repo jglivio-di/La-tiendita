@@ -187,7 +187,7 @@ class LocalPageVisionAnalyzer(
 
 object BubbleContourExtractor {
 
-    private const val WORK_SIDE = 96          // lado máximo del recorte de trabajo (px)
+    private const val WORK_SIDE = 128         // mayor resolución para no perder el trazo negro fino
     private const val MAX_LEAK_BORDER = 0.45f // si la región toca más del 45% del borde, es fuga al fondo
     private const val MIN_AREA = 0.20f        // región demasiado chica = no es el globo
 
@@ -203,7 +203,7 @@ object BubbleContourExtractor {
     fun extractOrganicContour(
         bitmap: Bitmap,
         normalizedBox: Rect,
-        rayCount: Int = 32
+        rayCount: Int = 64
     ): List<RawPoint> {
         val fallback = normalizedBox.toFallbackEllipse(rayCount)
         val bw = bitmap.width
@@ -211,7 +211,7 @@ object BubbleContourExtractor {
 
         val boxW = (normalizedBox.right - normalizedBox.left) * bw
         val boxH = (normalizedBox.bottom - normalizedBox.top) * bh
-        val pad = (0.03f * max(boxW, boxH)).toInt()
+        val pad = (0.08f * max(boxW, boxH)).toInt()
         val left = ((normalizedBox.left * bw).toInt() - pad).coerceIn(0, bw - 1)
         val top = ((normalizedBox.top * bh).toInt() - pad).coerceIn(0, bh - 1)
         val right = ((normalizedBox.right * bw).toInt() + pad).coerceIn(left + 1, bw)
@@ -323,10 +323,29 @@ object BubbleContourExtractor {
         }
         if (borderFilled > MAX_LEAK_BORDER * (2 * (sw + sh))) return fallback
 
+        // Dilatación morfológica (4 pasadas con 8-vecinos) para absorber todo el trazo negro
+        // exterior del globo y respetar su contorno dibujado completo.
+        var mask = BooleanArray(n) { !outside[it] }
+        repeat(4) {
+            val dilated = mask.copyOf()
+            for (y in 1 until sh - 1) {
+                val row = y * sw
+                for (x in 1 until sw - 1) {
+                    val idx = row + x
+                    if (mask[idx]) {
+                        dilated[idx - sw - 1] = true; dilated[idx - sw] = true; dilated[idx - sw + 1] = true
+                        dilated[idx - 1] = true;                                dilated[idx + 1] = true
+                        dilated[idx + sw - 1] = true; dilated[idx + sw] = true; dilated[idx + sw + 1] = true
+                    }
+                }
+            }
+            mask = dilated
+        }
+
         val cx = sumX / area
         val cy = sumY / area
 
-        // Polígono radial: hasta dónde llega la región en cada ángulo (tolera 2 px de hueco)
+        // Polígono radial sobre la máscara dilatada (incluye el borde negro de tinta)
         val radii = FloatArray(rayCount)
         for (i in 0 until rayCount) {
             val angle = 2.0 * PI * i / rayCount
@@ -340,25 +359,26 @@ object BubbleContourExtractor {
                 val x = (cx + cosA * d).toInt()
                 val y = (cy + sinA * d).toInt()
                 if (x < 0 || y < 0 || x >= sw || y >= sh) break
-                if (!outside[y * sw + x]) {
+                if (mask[y * sw + x]) {
                     best = d
                     gap = 0
                 } else {
                     gap++
-                    if (gap > 4) break
+                    if (gap > 3) break
                 }
             }
             radii[i] = best
         }
 
-        // Mediana de 5 (quita colas finas) + suavizado
-        val med = FloatArray(rayCount) { i ->
-            val w = FloatArray(5) { j -> radii[(i + j - 2 + rayCount) % rayCount] }
-            w.sort()
-            w[2]
+        // Envolvente exterior local (máximo de vecinos + suavizado) para no encoger curvas hacia adentro
+        val outer = FloatArray(rayCount) { i ->
+            val prev = radii[(i - 1 + rayCount) % rayCount]
+            val curr = radii[i]
+            val next = radii[(i + 1) % rayCount]
+            max(curr, (prev + next) * 0.5f)
         }
         val smooth = FloatArray(rayCount) { i ->
-            (med[(i - 1 + rayCount) % rayCount] + 2f * med[i] + med[(i + 1) % rayCount]) / 4f
+            (outer[(i - 1 + rayCount) % rayCount] + 2f * outer[i] + outer[(i + 1) % rayCount]) / 4f
         }
 
         return (0 until rayCount).map { i ->

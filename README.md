@@ -1,4 +1,4 @@
-# The Hub — Maqueta Funcional Android (Kotlin + Jetpack Compose)
+# La Tiendita — Lector de Cómics Android (Kotlin + Jetpack Compose)
 
 Proyecto Android Studio completo listo para abrir, compilar y probar en dispositivo o emulador.
 
@@ -16,8 +16,8 @@ Proyecto Android Studio completo listo para abrir, compilar y probar en disposit
    - **Ver Detección:** Superpone los contornos de viñetas (cian) y polígonos de globos (amarillo) para inspeccionar cómo está viendo la página.
 
 ## Cómo abrir en Android Studio
-1. Descomprimí `the_hub_android_prototype.zip`.
-2. En Android Studio elegí **File > Open** y seleccioná la carpeta `TheHubPrototype`.
+1. Descomprimí `La-tiendita-v4.6.zip`.
+2. En Android Studio elegí **File > Open** y seleccioná la carpeta `La-tiendita-v4.6`.
 3. Esperá la sincronización de Gradle y ejecutá **Run (`app`)** en tu teléfono Android.
 
 ## Siguiente paso para producción
@@ -34,3 +34,13 @@ Contrato: entrada `[1,H,W,3]`; una salida `[1,4+C,N]` o `[1,N,4+C]`; clases en e
 - **Globo con escala propia (estilo Seeneva):** en los pasos de globo la cámara permanece quieta encuadrando la viñeta y es el propio globo el que se agranda suavemente sobre ella.
 - **Sin contornos blancos:** se eliminaron los bordes y halos blancos alrededor de viñetas y globos para una lectura limpia.
 - **Filtro de mini-detecciones:** umbral de área/lado mínimo para descartar globos diminutos y filtro OCR más estricto contra onomatopeyas o glifos sueltos.
+
+## Recorte de contorno negro y rebranding oficial (v4.6)
+- **Nombre oficial:** la app pasa a llamarse **La Tiendita**.
+- **Recorte con contorno de tinta:** dilatación morfológica sobre la máscara del globo y 64 rayos para capturar el trazo negro exterior completo y su forma real.
+- **Mayor ampliación de globos:** escala adaptativa ampliada hasta `2.15x` dentro de la viñeta.
+
+## Correcciones v4.7
+- **Compilación:** se quitó un `val smooth` duplicado en `BubbleContourExtractor` (referenciaba `med`, que ya no existe).
+- **Globo agrandado dentro de pantalla:** escala (hasta 2.15x) y desplazamiento se calculan con el área visible real; ya no se corta en los bordes.
+- **Cámara guiada centrada:** viñeta y globo se centran siempre; fuera de la página se ve el fondo desenfocado.
