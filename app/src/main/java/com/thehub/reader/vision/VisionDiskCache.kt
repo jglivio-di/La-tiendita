@@ -67,8 +67,9 @@ class VisionDiskCache(context: Context) {
         pageIndex: Int,
         panels: List<DetectedPanel>,
         bubbles: List<DetectedBubble>
-    ) = withContext(Dispatchers.IO) {
-        runCatching {
+    ) {
+        withContext(Dispatchers.IO) {
+            runCatching {
             val file = pageFile(comicFingerprint, pageIndex)
             file.parentFile?.mkdirs()
 
@@ -103,6 +104,7 @@ class VisionDiskCache(context: Context) {
                 tmp.delete()
             }
             trimCacheIfNeeded()
+        }
         }
     }
 

@@ -99,8 +99,10 @@ class HighResRegionRenderer(context: Context? = null) {
         sourceId: String,
         pageIndex: Int,
         source: HighResRegionCapableSource
-    ) = withContext(Dispatchers.IO) {
-        getOrLoadMeta(sourceId, pageIndex, source)
+    ) {
+        withContext(Dispatchers.IO) {
+            getOrLoadMeta(sourceId, pageIndex, source)
+        }
     }
 
     suspend fun renderRegion(
