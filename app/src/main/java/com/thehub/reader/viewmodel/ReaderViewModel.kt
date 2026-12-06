@@ -23,6 +23,7 @@ import com.thehub.reader.prefs.ReaderPreferences
 import com.thehub.reader.render.DirectHighResRegionCapableSource
 import com.thehub.reader.render.HighResRegionCapableSource
 import com.thehub.reader.render.HighResRegionRenderer
+import com.thehub.reader.source.DemoSampleComicSource
 import com.thehub.reader.vision.ReadingOrderSorter
 import com.thehub.reader.vision.VisionDiskCache
 import kotlinx.coroutines.CancellationException
@@ -326,8 +327,12 @@ class ReaderViewModel(
         val cached = pageDetectionsCache.get(state.pageIndex)
         if (cached != null) {
             viewModelScope.launch(Dispatchers.Default) {
-                val layout = ReadingOrderSorter.sortPage(cached.first, cached.second, state.direction)
-                val rebuiltSteps = ReadingOrderSorter.buildCameraSteps(layout, newMode)
+                val rebuiltSteps = if (pageSource is DemoSampleComicSource && state.pageIndex == 0) {
+                    listOf(CameraStep.FullPage)
+                } else {
+                    val layout = ReadingOrderSorter.sortPage(cached.first, cached.second, state.direction)
+                    ReadingOrderSorter.buildCameraSteps(layout, newMode, isCoverPage = (state.pageIndex == 0))
+                }
                 _uiState.update {
                     it.copy(
                         viewMode = newMode,
@@ -398,8 +403,12 @@ class ReaderViewModel(
                 val currentDirection = _uiState.value.direction
                 val currentViewMode = _uiState.value.viewMode
                 val steps = withContext(Dispatchers.Default) {
-                    val layout = ReadingOrderSorter.sortPage(panels, bubbles, currentDirection)
-                    ReadingOrderSorter.buildCameraSteps(layout, currentViewMode)
+                    if (pageSource is DemoSampleComicSource && targetPage == 0) {
+                        listOf(CameraStep.FullPage)
+                    } else {
+                        val layout = ReadingOrderSorter.sortPage(panels, bubbles, currentDirection)
+                        ReadingOrderSorter.buildCameraSteps(layout, currentViewMode, isCoverPage = (targetPage == 0))
+                    }
                 }
 
                 val resolvedStepIndex = if (startAtLastStep) {
@@ -513,8 +522,12 @@ class ReaderViewModel(
         val cached = pageDetectionsCache.get(state.pageIndex)
         if (cached != null) {
             viewModelScope.launch(Dispatchers.Default) {
-                val layout = ReadingOrderSorter.sortPage(cached.first, cached.second, newDirection)
-                val reorderedSteps = ReadingOrderSorter.buildCameraSteps(layout, state.viewMode)
+                val reorderedSteps = if (pageSource is DemoSampleComicSource && state.pageIndex == 0) {
+                    listOf(CameraStep.FullPage)
+                } else {
+                    val layout = ReadingOrderSorter.sortPage(cached.first, cached.second, newDirection)
+                    ReadingOrderSorter.buildCameraSteps(layout, state.viewMode, isCoverPage = (state.pageIndex == 0))
+                }
                 _uiState.update {
                     it.copy(
                         direction = newDirection,

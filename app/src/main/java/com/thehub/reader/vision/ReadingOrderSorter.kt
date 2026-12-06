@@ -62,9 +62,14 @@ object ReadingOrderSorter {
 
     fun buildCameraSteps(
         layout: OrderedPageLayout,
-        viewMode: ViewStyleMode = ViewStyleMode.GUIDED
+        viewMode: ViewStyleMode = ViewStyleMode.GUIDED,
+        isCoverPage: Boolean = false
     ): List<CameraStep> {
         if (viewMode == ViewStyleMode.FULL_PAGE || layout.panels.isEmpty()) {
+            return listOf(CameraStep.FullPage)
+        }
+        val totalBubbles = layout.bubblesByPanel.values.sumOf { it.size }
+        if (isCoverPage && totalBubbles == 0 && layout.panels.size <= 1) {
             return listOf(CameraStep.FullPage)
         }
 
@@ -75,12 +80,40 @@ object ReadingOrderSorter {
         for (panel in layout.panels) {
             val bubbles = layout.bubblesByPanel[panel.id].orEmpty()
             if (panel.id != FULL_PAGE_PANEL_ID) {
+                // Expandir suavemente el recorte de la viñeta para no mutilar globos que
+                // sobrepasan el borde del marco de la viñeta.
+                var effLeft = panel.bounds.left
+                var effTop = panel.bounds.top
+                var effRight = panel.bounds.right
+                var effBottom = panel.bounds.bottom
+                for (ob in bubbles) {
+                    val bb = ob.bubble.bounds
+                    if (bb.left < effLeft) effLeft = bb.left
+                    if (bb.top < effTop) effTop = bb.top
+                    if (bb.right > effRight) effRight = bb.right
+                    if (bb.bottom > effBottom) effBottom = bb.bottom
+                }
+                val expandedBounds = if (bubbles.isNotEmpty() &&
+                    (effLeft < panel.bounds.left || effTop < panel.bounds.top ||
+                        effRight > panel.bounds.right || effBottom > panel.bounds.bottom)
+                ) {
+                    val pad = 0.006f
+                    Rect(
+                        left = (effLeft - pad).coerceIn(0f, 1f),
+                        top = (effTop - pad).coerceIn(0f, 1f),
+                        right = (effRight + pad).coerceIn(0f, 1f),
+                        bottom = (effBottom + pad).coerceIn(0f, 1f)
+                    )
+                } else {
+                    panel.bounds
+                }
+
                 stepIndex++
                 steps.add(
                     CameraStep.PanelFocus(
                         index = stepIndex,
                         panelId = panel.id,
-                        normalizedBounds = panel.bounds,
+                        normalizedBounds = expandedBounds,
                         normalizedPolygon = panel.polygon,
                         hasBubbles = bubbles.isNotEmpty()
                     )

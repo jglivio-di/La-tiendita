@@ -32,18 +32,25 @@ interface BubbleOcrEngine {
     suspend fun recognizeText(croppedBubble: Bitmap): String?
 }
 
-private const val OCR_PAD = 0.03f
+private const val OCR_PAD = 0.04f
 private const val MIN_BUBBLE_AREA_RATIO = 0.0055f
 private const val MIN_BUBBLE_SIDE_RATIO = 0.032f
+private const val MIN_FALLBACK_OCR_CONFIDENCE = 0.78f
+private const val MAX_FALLBACK_AREA_RATIO = 0.30f
 
 class LocalPageVisionAnalyzer(
     private val detector: ComicObjectDetector,
     private val ocrEngine: BubbleOcrEngine? = null,
     private val minPanelConfidence: Float = 0.45f,
-    private val minBubbleConfidence: Float = 0.55f,
+    private val minBubbleConfidence: Float = 0.56f,
     /** Con OCR activo, un globo sin texto solo se acepta si el detector está MUY seguro y tiene buen tamaño. */
     private val minConfidenceWithoutText: Float = 0.85f
 ) : PageVisionAnalyzer, Closeable {
+
+    private data class BubbleCandidate(
+        val bubble: DetectedBubble,
+        val usedFallback: Boolean
+    )
 
     override fun close() {
         (detector as? Closeable)?.close()
@@ -68,8 +75,8 @@ class LocalPageVisionAnalyzer(
                 )
             }
 
-        // Orden correcto: detectar -> filtrar mini-detecciones -> contorno -> separar globos pegados -> OCR.
-        val detectedBubbles = rawDetections
+        // Orden correcto: detectar -> filtrar mini-detecciones -> contorno -> separar globos pegados -> OCR -> depurar falsos positivos.
+        val detectedCandidates = rawDetections
             .filter { det ->
                 if (!det.label.equals("bubble", ignoreCase = true) || det.confidence < minBubbleConfidence) {
                     return@filter false
@@ -79,42 +86,112 @@ class LocalPageVisionAnalyzer(
             }
             .mapIndexed { idx, det ->
                 val clamped = det.normalizedBox.clampUnit()
-                DetectedBubble(
-                    id = idx + 1,
-                    bounds = clamped,
-                    polygon = BubbleContourExtractor.extractOrganicContour(
-                        bitmap = androidBitmap,
-                        normalizedBox = clamped
+                val contour = BubbleContourExtractor.extractOrganicContourWithMeta(
+                    bitmap = androidBitmap,
+                    normalizedBox = clamped
+                )
+                val effectiveBounds = if (!contour.usedFallback && contour.polygon.size >= 4) {
+                    polygonBounds(contour.polygon, clamped)
+                } else {
+                    clamped
+                }
+                BubbleCandidate(
+                    bubble = DetectedBubble(
+                        id = idx + 1,
+                        bounds = effectiveBounds,
+                        polygon = contour.polygon,
+                        ocrText = null,
+                        confidence = det.confidence
                     ),
-                    ocrText = null,
-                    confidence = det.confidence
+                    usedFallback = contour.usedFallback
                 )
             }
 
-        val splitBubbles = detectedBubbles
-            .flatMap { BubbleSplitter.splitIfMerged(it) }
-            .filter { isValidBubbleSize(it.bounds) }
-            .mapIndexed { idx, bubble -> bubble.copy(id = idx + 1) }
+        val splitCandidates = detectedCandidates
+            .flatMap { cand ->
+                BubbleSplitter.splitIfMerged(cand.bubble)
+                    .filter { isValidBubbleSize(it.bounds) }
+                    .map { split -> BubbleCandidate(split, cand.usedFallback) }
+            }
+            .mapIndexed { idx, cand -> cand.copy(bubble = cand.bubble.copy(id = idx + 1)) }
 
-        val bubbles = if (ocrEngine == null) {
-            splitBubbles
+        val ocrFiltered = if (ocrEngine == null) {
+            splitCandidates
         } else {
             coroutineScope {
-                splitBubbles
-                    .map { bubble ->
-                        async { bubble.copy(ocrText = extractBubbleText(androidBitmap, bubble.bounds)) }
+                splitCandidates
+                    .map { cand ->
+                        async {
+                            val text = extractBubbleText(androidBitmap, cand.bubble.bounds)
+                            cand.copy(bubble = cand.bubble.copy(ocrText = text))
+                        }
                     }
                     .awaitAll()
-                    // Falsos positivos / onomatopeyas sueltas: sin texto válido y sin alta confianza + tamaño.
-                    .filter { bubble ->
-                        bubble.ocrText != null ||
-                            (bubble.confidence >= minConfidenceWithoutText &&
-                                (bubble.bounds.width * bubble.bounds.height) >= MIN_BUBBLE_AREA_RATIO * 2.5f)
+                    .filter { cand ->
+                        val b = cand.bubble
+                        val area = b.bounds.width * b.bounds.height
+                        if (cand.usedFallback) {
+                            // Un contorno fallido (sin interior claro encerrado) suele ser rostro o fondo:
+                            // solo se conserva si tiene texto claro, alta confianza y tamaño razonable.
+                            b.ocrText != null &&
+                                b.confidence >= MIN_FALLBACK_OCR_CONFIDENCE &&
+                                area <= MAX_FALLBACK_AREA_RATIO
+                        } else {
+                            b.ocrText != null ||
+                                (b.confidence >= minConfidenceWithoutText &&
+                                    area >= MIN_BUBBLE_AREA_RATIO * 2.5f)
+                        }
                     }
             }
         }
 
+        val bubbles = deduplicateOverlappingBubbles(ocrFiltered)
+            .mapIndexed { idx, cand -> cand.bubble.copy(id = idx + 1) }
+
         return panels to bubbles
+    }
+
+    private fun polygonBounds(polygon: List<RawPoint>, fallback: Rect): Rect {
+        var minX = 1f
+        var minY = 1f
+        var maxX = 0f
+        var maxY = 0f
+        for (pt in polygon) {
+            if (pt.x < minX) minX = pt.x
+            if (pt.y < minY) minY = pt.y
+            if (pt.x > maxX) maxX = pt.x
+            if (pt.y > maxY) maxY = pt.y
+        }
+        return if (maxX - minX > 0.01f && maxY - minY > 0.01f) {
+            Rect(minX.coerceIn(0f, 1f), minY.coerceIn(0f, 1f), maxX.coerceIn(0f, 1f), maxY.coerceIn(0f, 1f))
+        } else {
+            fallback
+        }
+    }
+
+    private fun deduplicateOverlappingBubbles(candidates: List<BubbleCandidate>): List<BubbleCandidate> {
+        if (candidates.size <= 1) return candidates
+        val sorted = candidates.sortedWith(
+            compareBy<BubbleCandidate> { it.usedFallback }
+                .thenByDescending { it.bubble.ocrText != null }
+                .thenByDescending { it.bubble.confidence }
+                .thenBy { it.bubble.bounds.width * it.bubble.bounds.height }
+        )
+        val kept = mutableListOf<BubbleCandidate>()
+        for (cand in sorted) {
+            val rect = cand.bubble.bounds
+            val area = (rect.width * rect.height).coerceAtLeast(1e-6f)
+            val overlapsExisting = kept.any { existing ->
+                val er = existing.bubble.bounds
+                val interW = (minOf(rect.right, er.right) - maxOf(rect.left, er.left)).coerceAtLeast(0f)
+                val interH = (minOf(rect.bottom, er.bottom) - maxOf(rect.top, er.top)).coerceAtLeast(0f)
+                val inter = interW * interH
+                val minArea = minOf(area, (er.width * er.height).coerceAtLeast(1e-6f))
+                inter / minArea >= 0.55f
+            }
+            if (!overlapsExisting) kept.add(cand)
+        }
+        return kept
     }
 
     private fun isValidBubbleSize(box: Rect): Boolean {
@@ -186,32 +263,34 @@ class LocalPageVisionAnalyzer(
 
 object BubbleContourExtractor {
 
-    private const val WORK_SIDE = 240         // alta resolución para fidelidad de contorno y cola
-    private const val MAX_LEAK_BORDER = 0.32f // si toca >32% del borde recortado, se fugó al fondo/gutter
+    data class ContourResult(
+        val polygon: List<RawPoint>,
+        val usedFallback: Boolean
+    )
+
+    private const val WORK_SIDE = 320         // mayor resolución para curvas orgánicas y colas limpias
+    private const val MAX_LEAK_BORDER = 0.26f // si toca >26% del borde recortado, se fugó al fondo/gutter
     private const val MIN_AREA = 0.16f        // región demasiado chica = falso positivo
 
-    /**
-     * Trazado exacto del contorno exterior del globo de diálogo:
-     *  1. Recorta el box con margen moderado (6%) evitando invadir la calle blanca entre viñetas.
-     *  2. Detecta el interior claro del globo (componente conectada central) y rellena el texto.
-     *  3. Expande la máscara SOLO sobre el trazo negro de tinta adyacente al blanco del globo
-     *     (sin saltar a otros globos cercanos ni a bordes de viñeta), y realiza una dilatación
-     *     mínima de 1 px para incluir el borde exterior anti-aliased de la tinta negra.
-     *  4. Extrae el contorno exterior mediante Moore-Neighbor tracing + Douglas-Peucker fino.
-     */
     fun extractOrganicContour(
         bitmap: Bitmap,
         normalizedBox: Rect,
         rayCount: Int = 64
-    ): List<RawPoint> {
-        val fallback = normalizedBox.toFallbackEllipse(rayCount)
+    ): List<RawPoint> = extractOrganicContourWithMeta(bitmap, normalizedBox, rayCount).polygon
+
+    fun extractOrganicContourWithMeta(
+        bitmap: Bitmap,
+        normalizedBox: Rect,
+        rayCount: Int = 64
+    ): ContourResult {
+        val fallback = ContourResult(normalizedBox.toFallbackEllipse(rayCount), usedFallback = true)
         val bw = bitmap.width
         val bh = bitmap.height
 
         val boxW = (normalizedBox.right - normalizedBox.left) * bw
         val boxH = (normalizedBox.bottom - normalizedBox.top) * bh
-        // Margen acotado (6% del lado menor, máx 18px) para no tocar calles blancas ni globos vecinos
-        val pad = (0.06f * kotlin.math.min(boxW, boxH)).toInt().coerceIn(3, 18)
+        // Margen proporcional (10% del lado menor, hasta 48px) para capturar globos que sobresalen del panel o box
+        val pad = (0.10f * kotlin.math.min(boxW, boxH)).toInt().coerceIn(8, 48)
         val left = ((normalizedBox.left * bw).toInt() - pad).coerceIn(0, bw - 1)
         val top = ((normalizedBox.top * bh).toInt() - pad).coerceIn(0, bh - 1)
         val right = ((normalizedBox.right * bw).toInt() + pad).coerceIn(left + 1, bw)
@@ -234,9 +313,9 @@ object BubbleContourExtractor {
 
         val g = FloatArray(n) { pixelLuma(px[it]) }
 
-        // 1. Blanco interior del globo (percentil 88 del centro) usando FloatArray primitivo
-        val cx0 = (sw * 0.24f).toInt(); val cx1 = (sw * 0.76f).toInt()
-        val cy0 = (sh * 0.24f).toInt(); val cy1 = (sh * 0.76f).toInt()
+        // 1. Blanco interior del globo (percentil 90 del núcleo central) usando FloatArray primitivo
+        val cx0 = (sw * 0.28f).toInt(); val cx1 = (sw * 0.72f).toInt()
+        val cy0 = (sh * 0.28f).toInt(); val cy1 = (sh * 0.72f).toInt()
         val centerCount = (cx1 - cx0).coerceAtLeast(0) * (cy1 - cy0).coerceAtLeast(0)
         if (centerCount == 0) return fallback
         val center = FloatArray(centerCount)
@@ -248,8 +327,8 @@ object BubbleContourExtractor {
             }
         }
         java.util.Arrays.sort(center)
-        val whiteRef = center[(centerCount * 0.88f).toInt().coerceAtMost(centerCount - 1)]
-        val whiteThreshold = max(145f, whiteRef - 32f)
+        val whiteRef = center[(centerCount * 0.90f).toInt().coerceAtMost(centerCount - 1)]
+        val whiteThreshold = max(165f, whiteRef - 24f)
         val bright = BooleanArray(n) { g[it] >= whiteThreshold }
 
         // 2. Componente conectada (4-vecinos) que más cubre el centro del box
@@ -320,7 +399,9 @@ object BubbleContourExtractor {
             if (!outside[y * sw]) borderFilled++
             if (!outside[y * sw + sw - 1]) borderFilled++
         }
-        if (borderFilled > MAX_LEAK_BORDER * (2 * (sw + sh))) return fallback
+        val perimeter = 2 * (sw + sh)
+        if (borderFilled > MAX_LEAK_BORDER * perimeter) return fallback
+        if (area > 0.85f * n && borderFilled > 0.14f * perimeter) return fallback
 
         // 4. Absorber SOLO el trazo negro de tinta pegado al borde del globo blanco.
         // Usamos conectividad de 4-vecinos y máximo 3 pasos para que la línea negra incluya
@@ -371,12 +452,15 @@ object BubbleContourExtractor {
         val invK = 1f / k
         val invBw = 1f / bw
         val invBh = 1f / bh
-        return List(simplified.size) { i ->
-            RawPoint(
-                x = ((left + (simplified.x[i] + 0.5f) * invK) * invBw).coerceIn(0f, 1f),
-                y = ((top + (simplified.y[i] + 0.5f) * invK) * invBh).coerceIn(0f, 1f)
-            )
-        }
+        return ContourResult(
+            polygon = List(simplified.size) { i ->
+                RawPoint(
+                    x = ((left + (simplified.x[i] + 0.5f) * invK) * invBw).coerceIn(0f, 1f),
+                    y = ((top + (simplified.y[i] + 0.5f) * invK) * invBh).coerceIn(0f, 1f)
+                )
+            },
+            usedFallback = false
+        )
     }
 
     private class FloatPointList(initialCapacity: Int = 256) {

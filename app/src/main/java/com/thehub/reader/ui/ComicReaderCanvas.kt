@@ -128,13 +128,32 @@ fun List<RawPoint>.toContainerPath(
     val cy = sumY / size
     val factor = 1f + expandRatio
 
-    forEachIndexed { index, pt ->
+    val px = FloatArray(size)
+    val py = FloatArray(size)
+    for (i in 0 until size) {
+        val pt = this[i]
         val nx = (cx + (pt.x - cx) * factor).coerceIn(0f, 1f)
         val ny = (cy + (pt.y - cy) * factor).coerceIn(0f, 1f)
-        val px = imageRect.left + nx * imageRect.width
-        val py = imageRect.top + ny * imageRect.height
+        px[i] = imageRect.left + nx * imageRect.width
+        py[i] = imageRect.top + ny * imageRect.height
+    }
 
-        if (index == 0) path.moveTo(px, py) else path.lineTo(px, py)
+    if (size < 5) {
+        path.moveTo(px[0], py[0])
+        for (i in 1 until size) path.lineTo(px[i], py[i])
+        path.close()
+        return path
+    }
+
+    // Suavizado cuadrático cerrado por puntos medios para curvas orgánicas sin dientes de sierra al hacer zoom
+    val startMidX = (px[size - 1] + px[0]) * 0.5f
+    val startMidY = (py[size - 1] + py[0]) * 0.5f
+    path.moveTo(startMidX, startMidY)
+    for (i in 0 until size) {
+        val next = (i + 1) % size
+        val midX = (px[i] + px[next]) * 0.5f
+        val midY = (py[i] + py[next]) * 0.5f
+        path.quadraticTo(px[i], py[i], midX, midY)
     }
     path.close()
     return path
@@ -354,7 +373,7 @@ fun ComicReaderCanvas(
                     } else {
                         step.normalizedBounds
                     }
-                    latestRequestHd(targetRect, (screenW * 1.4f).roundToInt(), (screenH * 1.4f).roundToInt(), 0L)
+                    latestRequestHd(targetRect, (screenW * 2.2f).roundToInt(), (screenH * 2.2f).roundToInt(), 0L)
                 }
             }
         }

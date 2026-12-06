@@ -170,7 +170,7 @@ class VisionDiskCache(context: Context) {
     }
 
     private companion object {
-        const val CACHE_VERSION = 2
+        const val CACHE_VERSION = 3
         const val MAX_CACHE_BYTES = 48L * 1024L * 1024L
     }
 }

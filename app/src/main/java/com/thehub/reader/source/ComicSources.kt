@@ -763,7 +763,7 @@ class DemoSampleComicSource : ComicPageSource {
     private fun drawCoverPage(canvas: Canvas, paint: Paint, w: Int, h: Int) {
         canvas.drawColor(Color.rgb(24, 28, 42))
         paint.color = Color.rgb(230, 57, 70)
-        canvas.drawCircle(w * 0.5f, h * 0.48f, w * 0.34f, paint)
+        canvas.drawCircle(w * 0.5f, h * 0.50f, w * 0.34f, paint)
 
         paint.color = Color.rgb(255, 214, 10)
         paint.textAlign = Paint.Align.CENTER
