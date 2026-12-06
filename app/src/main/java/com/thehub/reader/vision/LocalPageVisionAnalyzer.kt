@@ -1,6 +1,7 @@
 package com.thehub.reader.vision
 
 import android.graphics.Bitmap
+import android.graphics.Color as AndroidColor
 import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asAndroidBitmap
@@ -32,25 +33,18 @@ interface BubbleOcrEngine {
     suspend fun recognizeText(croppedBubble: Bitmap): String?
 }
 
-private const val OCR_PAD = 0.04f
+private const val OCR_PAD = 0.03f
 private const val MIN_BUBBLE_AREA_RATIO = 0.0055f
 private const val MIN_BUBBLE_SIDE_RATIO = 0.032f
-private const val MIN_FALLBACK_OCR_CONFIDENCE = 0.78f
-private const val MAX_FALLBACK_AREA_RATIO = 0.30f
 
 class LocalPageVisionAnalyzer(
     private val detector: ComicObjectDetector,
     private val ocrEngine: BubbleOcrEngine? = null,
     private val minPanelConfidence: Float = 0.45f,
-    private val minBubbleConfidence: Float = 0.56f,
+    private val minBubbleConfidence: Float = 0.55f,
     /** Con OCR activo, un globo sin texto solo se acepta si el detector está MUY seguro y tiene buen tamaño. */
     private val minConfidenceWithoutText: Float = 0.85f
 ) : PageVisionAnalyzer, Closeable {
-
-    private data class BubbleCandidate(
-        val bubble: DetectedBubble,
-        val usedFallback: Boolean
-    )
 
     override fun close() {
         (detector as? Closeable)?.close()
@@ -75,8 +69,8 @@ class LocalPageVisionAnalyzer(
                 )
             }
 
-        // Orden correcto: detectar -> filtrar mini-detecciones -> contorno -> separar globos pegados -> OCR -> depurar falsos positivos.
-        val detectedCandidates = rawDetections
+        // Orden correcto: detectar -> filtrar mini-detecciones -> contorno -> separar globos pegados -> OCR.
+        val detectedBubbles = rawDetections
             .filter { det ->
                 if (!det.label.equals("bubble", ignoreCase = true) || det.confidence < minBubbleConfidence) {
                     return@filter false
@@ -86,112 +80,42 @@ class LocalPageVisionAnalyzer(
             }
             .mapIndexed { idx, det ->
                 val clamped = det.normalizedBox.clampUnit()
-                val contour = BubbleContourExtractor.extractOrganicContourWithMeta(
-                    bitmap = androidBitmap,
-                    normalizedBox = clamped
-                )
-                val effectiveBounds = if (!contour.usedFallback && contour.polygon.size >= 4) {
-                    polygonBounds(contour.polygon, clamped)
-                } else {
-                    clamped
-                }
-                BubbleCandidate(
-                    bubble = DetectedBubble(
-                        id = idx + 1,
-                        bounds = effectiveBounds,
-                        polygon = contour.polygon,
-                        ocrText = null,
-                        confidence = det.confidence
+                DetectedBubble(
+                    id = idx + 1,
+                    bounds = clamped,
+                    polygon = BubbleContourExtractor.extractOrganicContour(
+                        bitmap = androidBitmap,
+                        normalizedBox = clamped
                     ),
-                    usedFallback = contour.usedFallback
+                    ocrText = null,
+                    confidence = det.confidence
                 )
             }
 
-        val splitCandidates = detectedCandidates
-            .flatMap { cand ->
-                BubbleSplitter.splitIfMerged(cand.bubble)
-                    .filter { isValidBubbleSize(it.bounds) }
-                    .map { split -> BubbleCandidate(split, cand.usedFallback) }
-            }
-            .mapIndexed { idx, cand -> cand.copy(bubble = cand.bubble.copy(id = idx + 1)) }
+        val splitBubbles = detectedBubbles
+            .flatMap { BubbleSplitter.splitIfMerged(it) }
+            .filter { isValidBubbleSize(it.bounds) }
+            .mapIndexed { idx, bubble -> bubble.copy(id = idx + 1) }
 
-        val ocrFiltered = if (ocrEngine == null) {
-            splitCandidates
+        val bubbles = if (ocrEngine == null) {
+            splitBubbles
         } else {
             coroutineScope {
-                splitCandidates
-                    .map { cand ->
-                        async {
-                            val text = extractBubbleText(androidBitmap, cand.bubble.bounds)
-                            cand.copy(bubble = cand.bubble.copy(ocrText = text))
-                        }
+                splitBubbles
+                    .map { bubble ->
+                        async { bubble.copy(ocrText = extractBubbleText(androidBitmap, bubble.bounds)) }
                     }
                     .awaitAll()
-                    .filter { cand ->
-                        val b = cand.bubble
-                        val area = b.bounds.width * b.bounds.height
-                        if (cand.usedFallback) {
-                            // Un contorno fallido (sin interior claro encerrado) suele ser rostro o fondo:
-                            // solo se conserva si tiene texto claro, alta confianza y tamaño razonable.
-                            b.ocrText != null &&
-                                b.confidence >= MIN_FALLBACK_OCR_CONFIDENCE &&
-                                area <= MAX_FALLBACK_AREA_RATIO
-                        } else {
-                            b.ocrText != null ||
-                                (b.confidence >= minConfidenceWithoutText &&
-                                    area >= MIN_BUBBLE_AREA_RATIO * 2.5f)
-                        }
+                    // Falsos positivos / onomatopeyas sueltas: sin texto válido y sin alta confianza + tamaño.
+                    .filter { bubble ->
+                        bubble.ocrText != null ||
+                            (bubble.confidence >= minConfidenceWithoutText &&
+                                (bubble.bounds.width * bubble.bounds.height) >= MIN_BUBBLE_AREA_RATIO * 2.5f)
                     }
             }
         }
 
-        val bubbles = deduplicateOverlappingBubbles(ocrFiltered)
-            .mapIndexed { idx, cand -> cand.bubble.copy(id = idx + 1) }
-
         return panels to bubbles
-    }
-
-    private fun polygonBounds(polygon: List<RawPoint>, fallback: Rect): Rect {
-        var minX = 1f
-        var minY = 1f
-        var maxX = 0f
-        var maxY = 0f
-        for (pt in polygon) {
-            if (pt.x < minX) minX = pt.x
-            if (pt.y < minY) minY = pt.y
-            if (pt.x > maxX) maxX = pt.x
-            if (pt.y > maxY) maxY = pt.y
-        }
-        return if (maxX - minX > 0.01f && maxY - minY > 0.01f) {
-            Rect(minX.coerceIn(0f, 1f), minY.coerceIn(0f, 1f), maxX.coerceIn(0f, 1f), maxY.coerceIn(0f, 1f))
-        } else {
-            fallback
-        }
-    }
-
-    private fun deduplicateOverlappingBubbles(candidates: List<BubbleCandidate>): List<BubbleCandidate> {
-        if (candidates.size <= 1) return candidates
-        val sorted = candidates.sortedWith(
-            compareBy<BubbleCandidate> { it.usedFallback }
-                .thenByDescending { it.bubble.ocrText != null }
-                .thenByDescending { it.bubble.confidence }
-                .thenBy { it.bubble.bounds.width * it.bubble.bounds.height }
-        )
-        val kept = mutableListOf<BubbleCandidate>()
-        for (cand in sorted) {
-            val rect = cand.bubble.bounds
-            val area = (rect.width * rect.height).coerceAtLeast(1e-6f)
-            val overlapsExisting = kept.any { existing ->
-                val er = existing.bubble.bounds
-                val interW = (minOf(rect.right, er.right) - maxOf(rect.left, er.left)).coerceAtLeast(0f)
-                val interH = (minOf(rect.bottom, er.bottom) - maxOf(rect.top, er.top)).coerceAtLeast(0f)
-                val inter = interW * interH
-                val minArea = minOf(area, (er.width * er.height).coerceAtLeast(1e-6f))
-                inter / minArea >= 0.55f
-            }
-            if (!overlapsExisting) kept.add(cand)
-        }
-        return kept
     }
 
     private fun isValidBubbleSize(box: Rect): Boolean {
@@ -263,34 +187,32 @@ class LocalPageVisionAnalyzer(
 
 object BubbleContourExtractor {
 
-    data class ContourResult(
-        val polygon: List<RawPoint>,
-        val usedFallback: Boolean
-    )
-
-    private const val WORK_SIDE = 320         // mayor resolución para curvas orgánicas y colas limpias
-    private const val MAX_LEAK_BORDER = 0.26f // si toca >26% del borde recortado, se fugó al fondo/gutter
+    private const val WORK_SIDE = 240         // alta resolución para fidelidad de contorno y cola
+    private const val MAX_LEAK_BORDER = 0.32f // si toca >32% del borde recortado, se fugó al fondo/gutter
     private const val MIN_AREA = 0.16f        // región demasiado chica = falso positivo
 
+    /**
+     * Trazado exacto del contorno exterior del globo de diálogo:
+     *  1. Recorta el box con margen moderado (6%) evitando invadir la calle blanca entre viñetas.
+     *  2. Detecta el interior claro del globo (componente conectada central) y rellena el texto.
+     *  3. Expande la máscara SOLO sobre el trazo negro de tinta adyacente al blanco del globo
+     *     (sin saltar a otros globos cercanos ni a bordes de viñeta), y realiza una dilatación
+     *     mínima de 1 px para incluir el borde exterior anti-aliased de la tinta negra.
+     *  4. Extrae el contorno exterior mediante Moore-Neighbor tracing + Douglas-Peucker fino.
+     */
     fun extractOrganicContour(
         bitmap: Bitmap,
         normalizedBox: Rect,
         rayCount: Int = 64
-    ): List<RawPoint> = extractOrganicContourWithMeta(bitmap, normalizedBox, rayCount).polygon
-
-    fun extractOrganicContourWithMeta(
-        bitmap: Bitmap,
-        normalizedBox: Rect,
-        rayCount: Int = 64
-    ): ContourResult {
-        val fallback = ContourResult(normalizedBox.toFallbackEllipse(rayCount), usedFallback = true)
+    ): List<RawPoint> {
+        val fallback = normalizedBox.toFallbackEllipse(rayCount)
         val bw = bitmap.width
         val bh = bitmap.height
 
         val boxW = (normalizedBox.right - normalizedBox.left) * bw
         val boxH = (normalizedBox.bottom - normalizedBox.top) * bh
-        // Margen proporcional (10% del lado menor, hasta 48px) para capturar globos que sobresalen del panel o box
-        val pad = (0.10f * kotlin.math.min(boxW, boxH)).toInt().coerceIn(8, 48)
+        // Margen acotado (6% del lado menor, máx 18px) para no tocar calles blancas ni globos vecinos
+        val pad = (0.06f * kotlin.math.min(boxW, boxH)).toInt().coerceIn(3, 18)
         val left = ((normalizedBox.left * bw).toInt() - pad).coerceIn(0, bw - 1)
         val top = ((normalizedBox.top * bh).toInt() - pad).coerceIn(0, bh - 1)
         val right = ((normalizedBox.right * bw).toInt() + pad).coerceIn(left + 1, bw)
@@ -313,22 +235,15 @@ object BubbleContourExtractor {
 
         val g = FloatArray(n) { pixelLuma(px[it]) }
 
-        // 1. Blanco interior del globo (percentil 90 del núcleo central) usando FloatArray primitivo
-        val cx0 = (sw * 0.28f).toInt(); val cx1 = (sw * 0.72f).toInt()
-        val cy0 = (sh * 0.28f).toInt(); val cy1 = (sh * 0.72f).toInt()
-        val centerCount = (cx1 - cx0).coerceAtLeast(0) * (cy1 - cy0).coerceAtLeast(0)
-        if (centerCount == 0) return fallback
-        val center = FloatArray(centerCount)
-        var cIdx = 0
-        for (y in cy0 until cy1) {
-            val rowOffset = y * sw
-            for (x in cx0 until cx1) {
-                center[cIdx++] = g[rowOffset + x]
-            }
-        }
-        java.util.Arrays.sort(center)
-        val whiteRef = center[(centerCount * 0.90f).toInt().coerceAtMost(centerCount - 1)]
-        val whiteThreshold = max(165f, whiteRef - 24f)
+        // 1. Blanco interior del globo (percentil 88 del centro)
+        val cx0 = (sw * 0.24f).toInt(); val cx1 = (sw * 0.76f).toInt()
+        val cy0 = (sh * 0.24f).toInt(); val cy1 = (sh * 0.76f).toInt()
+        val center = ArrayList<Float>((cx1 - cx0) * (cy1 - cy0))
+        for (y in cy0 until cy1) for (x in cx0 until cx1) center.add(g[y * sw + x])
+        if (center.isEmpty()) return fallback
+        center.sort()
+        val whiteRef = center[(center.size * 0.88f).toInt().coerceAtMost(center.size - 1)]
+        val whiteThreshold = max(145f, whiteRef - 32f)
         val bright = BooleanArray(n) { g[it] >= whiteThreshold }
 
         // 2. Componente conectada (4-vecinos) que más cubre el centro del box
@@ -399,9 +314,7 @@ object BubbleContourExtractor {
             if (!outside[y * sw]) borderFilled++
             if (!outside[y * sw + sw - 1]) borderFilled++
         }
-        val perimeter = 2 * (sw + sh)
-        if (borderFilled > MAX_LEAK_BORDER * perimeter) return fallback
-        if (area > 0.85f * n && borderFilled > 0.14f * perimeter) return fallback
+        if (borderFilled > MAX_LEAK_BORDER * (2 * (sw + sh))) return fallback
 
         // 4. Absorber SOLO el trazo negro de tinta pegado al borde del globo blanco.
         // Usamos conectividad de 4-vecinos y máximo 3 pasos para que la línea negra incluya
@@ -441,7 +354,7 @@ object BubbleContourExtractor {
         // de la línea negra sin dejar halo gris/blanco alrededor.
         val closed = dilateOnce(closeMask(mask, sw, sh), sw, sh)
 
-        // 5. Rastreo exacto de frontera exterior (Moore-Neighbor tracing) sobre buffers primitivos
+        // 5. Rastreo exacto de frontera exterior (Moore-Neighbor tracing)
         val boundary = traceOuterBoundary(closed, sw, sh)
         if (boundary.size < 6) return fallback
 
@@ -449,37 +362,11 @@ object BubbleContourExtractor {
         val simplified = simplifyClosedPolygon(boundary, epsilon = 0.55f)
         if (simplified.size < 4) return fallback
 
-        val invK = 1f / k
-        val invBw = 1f / bw
-        val invBh = 1f / bh
-        return ContourResult(
-            polygon = List(simplified.size) { i ->
-                RawPoint(
-                    x = ((left + (simplified.x[i] + 0.5f) * invK) * invBw).coerceIn(0f, 1f),
-                    y = ((top + (simplified.y[i] + 0.5f) * invK) * invBh).coerceIn(0f, 1f)
-                )
-            },
-            usedFallback = false
-        )
-    }
-
-    private class FloatPointList(initialCapacity: Int = 256) {
-        var x = FloatArray(initialCapacity)
-            private set
-        var y = FloatArray(initialCapacity)
-            private set
-        var size = 0
-            private set
-
-        fun add(px: Float, py: Float) {
-            if (size == x.size) {
-                val nextCap = x.size * 2
-                x = x.copyOf(nextCap)
-                y = y.copyOf(nextCap)
-            }
-            x[size] = px
-            y[size] = py
-            size++
+        return simplified.map { (pxCoord, pyCoord) ->
+            RawPoint(
+                x = ((left + (pxCoord + 0.5f) / k) / bw).coerceIn(0f, 1f),
+                y = ((top + (pyCoord + 0.5f) / k) / bh).coerceIn(0f, 1f)
+            )
         }
     }
 
@@ -528,7 +415,7 @@ object BubbleContourExtractor {
         return ero
     }
 
-    private fun traceOuterBoundary(mask: BooleanArray, w: Int, h: Int): FloatPointList {
+    private fun traceOuterBoundary(mask: BooleanArray, w: Int, h: Int): List<Pair<Float, Float>> {
         var startX = -1
         var startY = -1
         outer@ for (y in 1 until h - 1) {
@@ -541,12 +428,12 @@ object BubbleContourExtractor {
                 }
             }
         }
-        val points = FloatPointList(256)
-        if (startX == -1) return points
+        if (startX == -1) return emptyList()
 
         val nxOff = intArrayOf(-1, -1, 0, 1, 1, 1, 0, -1)
         val nyOff = intArrayOf(0, -1, -1, -1, 0, 1, 1, 1)
 
+        val points = ArrayList<Pair<Float, Float>>(256)
         var cx = startX
         var cy = startY
         var enterDir = 0
@@ -554,7 +441,7 @@ object BubbleContourExtractor {
         var steps = 0
 
         while (steps++ < maxSteps) {
-            points.add(cx.toFloat(), cy.toFloat())
+            points.add(cx.toFloat() to cy.toFloat())
             var foundNext = false
             for (k in 0 until 8) {
                 val dir = (enterDir + k) % 8
@@ -575,20 +462,18 @@ object BubbleContourExtractor {
     }
 
     private fun simplifyClosedPolygon(
-        pts: FloatPointList,
+        pts: List<Pair<Float, Float>>,
         epsilon: Float
-    ): FloatPointList {
+    ): List<Pair<Float, Float>> {
         if (pts.size <= 6) return pts
         var idxA = 0
         var idxB = pts.size / 2
         var maxDistSq = -1f
         val step = max(1, pts.size / 32)
-        for (i in 0 until pts.size step step) {
-            val xi = pts.x[i]
-            val yi = pts.y[i]
+        for (i in pts.indices step step) {
             for (j in i + 1 until pts.size step step) {
-                val dx = xi - pts.x[j]
-                val dy = yi - pts.y[j]
+                val dx = pts[i].first - pts[j].first
+                val dy = pts[i].second - pts[j].second
                 val d2 = dx * dx + dy * dy
                 if (d2 > maxDistSq) {
                     maxDistSq = d2
@@ -600,96 +485,61 @@ object BubbleContourExtractor {
         if (idxA > idxB) {
             val tmp = idxA; idxA = idxB; idxB = tmp
         }
-
-        val arc1Len = idxB - idxA + 1
-        val arc1X = FloatArray(arc1Len)
-        val arc1Y = FloatArray(arc1Len)
-        System.arraycopy(pts.x, idxA, arc1X, 0, arc1Len)
-        System.arraycopy(pts.y, idxA, arc1Y, 0, arc1Len)
-
-        val tailLen = pts.size - idxB
-        val headLen = idxA + 1
-        val arc2Len = tailLen + headLen
-        val arc2X = FloatArray(arc2Len)
-        val arc2Y = FloatArray(arc2Len)
-        System.arraycopy(pts.x, idxB, arc2X, 0, tailLen)
-        System.arraycopy(pts.x, 0, arc2X, tailLen, headLen)
-        System.arraycopy(pts.y, idxB, arc2Y, 0, tailLen)
-        System.arraycopy(pts.y, 0, arc2Y, tailLen, headLen)
-
-        val keep1 = BooleanArray(arc1Len)
-        val keep2 = BooleanArray(arc2Len)
-        rdpMark(arc1X, arc1Y, 0, arc1Len - 1, epsilon, keep1)
-        rdpMark(arc2X, arc2Y, 0, arc2Len - 1, epsilon, keep2)
-
-        val merged = FloatPointList(64)
-        for (i in 0 until arc1Len - 1) {
-            if (keep1[i]) merged.add(arc1X[i], arc1Y[i])
+        val arc1 = pts.subList(idxA, idxB + 1)
+        val arc2 = ArrayList<Pair<Float, Float>>(pts.size - (idxB - idxA) + 1).apply {
+            addAll(pts.subList(idxB, pts.size))
+            addAll(pts.subList(0, idxA + 1))
         }
-        for (i in 0 until arc2Len - 1) {
-            if (keep2[i]) merged.add(arc2X[i], arc2Y[i])
-        }
+        val s1 = rdpOpen(arc1, epsilon)
+        val s2 = rdpOpen(arc2, epsilon)
+        val merged = ArrayList<Pair<Float, Float>>(s1.size + s2.size)
+        merged.addAll(s1.dropLast(1))
+        merged.addAll(s2.dropLast(1))
         return merged
     }
 
-    private fun rdpMark(
-        xs: FloatArray,
-        ys: FloatArray,
-        start: Int,
-        end: Int,
-        epsilon: Float,
-        keep: BooleanArray
-    ) {
-        if (end - start < 2) {
-            for (i in start..end) keep[i] = true
-            return
-        }
+    private fun rdpOpen(pts: List<Pair<Float, Float>>, epsilon: Float): List<Pair<Float, Float>> {
+        if (pts.size < 3) return pts
         var maxDist = 0f
-        var index = start
-        val ax = xs[start]
-        val ay = ys[start]
-        val bx = xs[end]
-        val by = ys[end]
-        for (i in start + 1 until end) {
-            val d = perpendicularDistance(xs[i], ys[i], ax, ay, bx, by)
+        var index = 0
+        val end = pts.size - 1
+        for (i in 1 until end) {
+            val d = perpendicularDistance(pts[i], pts[0], pts[end])
             if (d > maxDist) {
                 maxDist = d
                 index = i
             }
         }
-        if (maxDist > epsilon) {
-            rdpMark(xs, ys, start, index, epsilon, keep)
-            rdpMark(xs, ys, index, end, epsilon, keep)
+        return if (maxDist > epsilon) {
+            val left = rdpOpen(pts.subList(0, index + 1), epsilon)
+            val right = rdpOpen(pts.subList(index, end + 1), epsilon)
+            left.dropLast(1) + right
         } else {
-            keep[start] = true
-            keep[end] = true
+            listOf(pts[0], pts[end])
         }
     }
 
     private fun perpendicularDistance(
-        px: Float,
-        py: Float,
-        ax: Float,
-        ay: Float,
-        bx: Float,
-        by: Float
+        p: Pair<Float, Float>,
+        a: Pair<Float, Float>,
+        b: Pair<Float, Float>
     ): Float {
-        val dx = bx - ax
-        val dy = by - ay
+        val dx = b.first - a.first
+        val dy = b.second - a.second
         val lenSq = dx * dx + dy * dy
         if (lenSq < 1e-6f) {
-            val dxp = px - ax
-            val dyp = py - ay
-            return kotlin.math.sqrt(dxp * dxp + dyp * dyp)
+            val px = p.first - a.first
+            val py = p.second - a.second
+            return kotlin.math.sqrt(px * px + py * py)
         }
-        val num = kotlin.math.abs(dy * px - dx * py + bx * ay - by * ax)
+        val num = kotlin.math.abs(dy * p.first - dx * p.second + b.first * a.second - b.second * a.first)
         return num / kotlin.math.sqrt(lenSq)
     }
 
     private fun pixelLuma(color: Int): Float {
-        val r = (color ushr 16) and 0xFF
-        val g = (color ushr 8) and 0xFF
-        val b = color and 0xFF
+        val r = AndroidColor.red(color)
+        val g = AndroidColor.green(color)
+        val b = AndroidColor.blue(color)
         return 0.299f * r + 0.587f * g + 0.114f * b
     }
 

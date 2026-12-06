@@ -5,11 +5,11 @@ import androidx.compose.ui.geometry.Rect
 import com.thehub.reader.model.CameraStep
 import com.thehub.reader.model.DetectedBubble
 import com.thehub.reader.model.DetectedPanel
+import com.thehub.reader.model.HalfLayout
 import com.thehub.reader.model.OrderedBubble
 import com.thehub.reader.model.OrderedPageLayout
 import com.thehub.reader.model.RawPoint
 import com.thehub.reader.model.ReadingDirection
-import com.thehub.reader.model.ViewStyleMode
 import kotlin.math.max
 import kotlin.math.min
 
@@ -17,18 +17,57 @@ object ReadingOrderSorter {
 
     private const val GUTTER_TOLERANCE = 0.01f   // 1% de la página
 
-    /** Id reservado para la "viñeta" sintética que cubre toda la página (splash pages). */
+    /** Ids reservados (<= 0) para viñetas sintéticas que cubren toda la página o una mitad. */
     const val FULL_PAGE_PANEL_ID = 0
 
+    /**
+     * Ordena viñetas y globos. Con [splitSpread] (página doble apaisada) se reparte todo por mitades
+     * (centro en X < 0,5 = mitad izquierda) y cada mitad se ordena por separado; el orden de las
+     * mitades sigue la dirección de lectura (RTL: primero la derecha).
+     */
     fun sortPage(
         rawPanels: List<DetectedPanel>,
         rawBubbles: List<DetectedBubble>,
-        direction: ReadingDirection
+        direction: ReadingDirection,
+        splitSpread: Boolean = false
     ): OrderedPageLayout {
-        // Sin viñetas pero con globos (splash page): la página completa hace de viñeta,
-        // así los globos siguen teniendo su paso de zoom.
+        if (!splitSpread) {
+            return sortSingle(rawPanels, rawBubbles, direction, FULL_PAGE_PANEL_ID, Rect(0f, 0f, 1f, 1f))
+        }
+        val leftBounds = Rect(0f, 0f, 0.5f, 1f)
+        val rightBounds = Rect(0.5f, 0f, 1f, 1f)
+        val left = sortSingle(
+            rawPanels.filter { it.bounds.center.x < 0.5f },
+            rawBubbles.filter { it.bounds.center.x < 0.5f },
+            direction, FULL_PAGE_PANEL_ID, leftBounds
+        )
+        val right = sortSingle(
+            rawPanels.filter { it.bounds.center.x >= 0.5f },
+            rawBubbles.filter { it.bounds.center.x >= 0.5f },
+            direction, FULL_PAGE_PANEL_ID - 1, rightBounds
+        )
+        val ordered = if (direction == ReadingDirection.RTL) {
+            listOf(right to rightBounds, left to leftBounds)
+        } else {
+            listOf(left to leftBounds, right to rightBounds)
+        }
+        return OrderedPageLayout(
+            panels = ordered.flatMap { it.first.panels },
+            bubblesByPanel = ordered.fold(emptyMap()) { acc, (layout, _) -> acc + layout.bubblesByPanel },
+            halves = ordered.map { (layout, bounds) -> HalfLayout(bounds, layout.panels.map { it.id }) }
+        )
+    }
+
+    private fun sortSingle(
+        rawPanels: List<DetectedPanel>,
+        rawBubbles: List<DetectedBubble>,
+        direction: ReadingDirection,
+        syntheticId: Int,
+        syntheticBounds: Rect
+    ): OrderedPageLayout {
+        // Sin viñetas pero con globos (splash page): el área completa hace de viñeta
         val panels = if (rawPanels.isEmpty() && rawBubbles.isNotEmpty()) {
-            listOf(fullPagePanel())
+            listOf(syntheticPanel(syntheticId, syntheticBounds))
         } else {
             rawPanels
         }
@@ -47,95 +86,61 @@ object ReadingOrderSorter {
                 OrderedBubble(bubble = b, panelId = panelId, orderInPanel = idx)
             }
         }
-
-        return OrderedPageLayout(
-            panels = orderedPanels,
-            bubblesByPanel = finalBubblesByPanel
-        )
+        return OrderedPageLayout(panels = orderedPanels, bubblesByPanel = finalBubblesByPanel)
     }
 
-    private fun fullPagePanel() = DetectedPanel(
-        id = FULL_PAGE_PANEL_ID,
-        bounds = Rect(0f, 0f, 1f, 1f),
-        polygon = listOf(RawPoint(0f, 0f), RawPoint(1f, 0f), RawPoint(1f, 1f), RawPoint(0f, 1f))
+    private fun syntheticPanel(id: Int, bounds: Rect) = DetectedPanel(
+        id = id,
+        bounds = bounds,
+        polygon = listOf(
+            RawPoint(bounds.left, bounds.top), RawPoint(bounds.right, bounds.top),
+            RawPoint(bounds.right, bounds.bottom), RawPoint(bounds.left, bounds.bottom)
+        )
     )
 
-    fun buildCameraSteps(
-        layout: OrderedPageLayout,
-        viewMode: ViewStyleMode = ViewStyleMode.GUIDED,
-        isCoverPage: Boolean = false
-    ): List<CameraStep> {
-        if (viewMode == ViewStyleMode.FULL_PAGE || layout.panels.isEmpty()) {
-            return listOf(CameraStep.FullPage)
-        }
-        val totalBubbles = layout.bubblesByPanel.values.sumOf { it.size }
-        if (isCoverPage && totalBubbles == 0 && layout.panels.size <= 1) {
-            return listOf(CameraStep.FullPage)
-        }
+    fun buildCameraSteps(layout: OrderedPageLayout): List<CameraStep> {
+        if (layout.panels.isEmpty() && layout.halves.isEmpty()) return listOf(CameraStep.FullPage)
 
         val steps = mutableListOf<CameraStep>()
-        var stepIndex = 0
-        steps.add(CameraStep.FullPage)
 
-        for (panel in layout.panels) {
+        fun addPanel(panel: DetectedPanel) {
             val bubbles = layout.bubblesByPanel[panel.id].orEmpty()
-            if (panel.id != FULL_PAGE_PANEL_ID) {
-                // Expandir suavemente el recorte de la viñeta para no mutilar globos que
-                // sobrepasan el borde del marco de la viñeta.
-                var effLeft = panel.bounds.left
-                var effTop = panel.bounds.top
-                var effRight = panel.bounds.right
-                var effBottom = panel.bounds.bottom
-                for (ob in bubbles) {
-                    val bb = ob.bubble.bounds
-                    if (bb.left < effLeft) effLeft = bb.left
-                    if (bb.top < effTop) effTop = bb.top
-                    if (bb.right > effRight) effRight = bb.right
-                    if (bb.bottom > effBottom) effBottom = bb.bottom
-                }
-                val expandedBounds = if (bubbles.isNotEmpty() &&
-                    (effLeft < panel.bounds.left || effTop < panel.bounds.top ||
-                        effRight > panel.bounds.right || effBottom > panel.bounds.bottom)
-                ) {
-                    val pad = 0.006f
-                    Rect(
-                        left = (effLeft - pad).coerceIn(0f, 1f),
-                        top = (effTop - pad).coerceIn(0f, 1f),
-                        right = (effRight + pad).coerceIn(0f, 1f),
-                        bottom = (effBottom + pad).coerceIn(0f, 1f)
-                    )
-                } else {
-                    panel.bounds
-                }
-
-                stepIndex++
+            // Las viñetas sintéticas (id <= 0) no tienen paso propio: sería igual a la vista completa
+            if (panel.id > 0) {
                 steps.add(
                     CameraStep.PanelFocus(
-                        index = stepIndex,
+                        index = steps.size,
                         panelId = panel.id,
-                        normalizedBounds = expandedBounds,
+                        normalizedBounds = panel.bounds,
                         normalizedPolygon = panel.polygon,
                         hasBubbles = bubbles.isNotEmpty()
                     )
                 )
             }
-
-            if (viewMode == ViewStyleMode.GUIDED) {
-                for (orderedBubble in bubbles) {
-                    val b = orderedBubble.bubble
-                    stepIndex++
-                    steps.add(
-                        CameraStep.BubbleZoom(
-                            index = stepIndex,
-                            panelId = panel.id,
-                            bubbleId = b.id,
-                            normalizedBounds = b.bounds,
-                            normalizedPolygon = b.polygon,
-                            ocrText = b.ocrText
-                        )
+            for (orderedBubble in bubbles) {
+                val b = orderedBubble.bubble
+                steps.add(
+                    CameraStep.BubbleZoom(
+                        index = steps.size,
+                        panelId = panel.id,
+                        bubbleId = b.id,
+                        normalizedBounds = b.bounds,
+                        normalizedPolygon = b.polygon,
+                        ocrText = b.ocrText
                     )
-                }
+                )
             }
+        }
+
+        if (layout.halves.isNotEmpty()) {
+            val panelsById = layout.panels.associateBy { it.id }
+            for (half in layout.halves) {
+                steps.add(CameraStep.HalfPage(index = steps.size, normalizedBounds = half.bounds))
+                half.panelIds.mapNotNull { panelsById[it] }.forEach { addPanel(it) }
+            }
+        } else {
+            steps.add(CameraStep.FullPage)
+            layout.panels.forEach { addPanel(it) }
         }
         return steps
     }

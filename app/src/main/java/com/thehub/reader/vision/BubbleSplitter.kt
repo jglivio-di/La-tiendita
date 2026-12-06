@@ -9,9 +9,9 @@ object BubbleSplitter {
 
     fun splitIfMerged(
         bubble: DetectedBubble,
-        minSubWidthRatio: Float = 0.25f,
-        minSubHeightRatio: Float = 0.25f,
-        narrowRatioThreshold: Float = 0.38f
+        minSubWidthRatio: Float = 0.22f,
+        minSubHeightRatio: Float = 0.22f,
+        narrowRatioThreshold: Float = 0.58f
     ): List<DetectedBubble> {
         val rect = bubble.bounds
         if (rect.width <= 0f || rect.height <= 0f) return listOf(bubble)
@@ -63,14 +63,8 @@ object BubbleSplitter {
         }
 
         if (bestIdx != -1 && lowestSpan <= maxSpan * narrowThreshold) {
-            var leftPeak = 0f
-            for (i in 0 until bestIdx) if (heights[i] > leftPeak) leftPeak = heights[i]
-            var rightPeak = 0f
-            for (i in bestIdx + 1 until samples) if (heights[i] > rightPeak) rightPeak = heights[i]
-            if (leftPeak >= lowestSpan * 2.0f && rightPeak >= lowestSpan * 2.0f) {
-                val cutX = rect.left + rect.width * ((bestIdx + 0.5f) / samples)
-                return cutX to lowestSpan
-            }
+            val cutX = rect.left + rect.width * ((bestIdx + 0.5f) / samples)
+            return cutX to lowestSpan
         }
         return null
     }
@@ -105,14 +99,8 @@ object BubbleSplitter {
         }
 
         if (bestIdx != -1 && lowestSpan <= maxSpan * narrowThreshold) {
-            var topPeak = 0f
-            for (i in 0 until bestIdx) if (widths[i] > topPeak) topPeak = widths[i]
-            var bottomPeak = 0f
-            for (i in bestIdx + 1 until samples) if (widths[i] > bottomPeak) bottomPeak = widths[i]
-            if (topPeak >= lowestSpan * 2.0f && bottomPeak >= lowestSpan * 2.0f) {
-                val cutY = rect.top + rect.height * ((bestIdx + 0.5f) / samples)
-                return cutY to lowestSpan
-            }
+            val cutY = rect.top + rect.height * ((bestIdx + 0.5f) / samples)
+            return cutY to lowestSpan
         }
         return null
     }

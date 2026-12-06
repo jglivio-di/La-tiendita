@@ -2,32 +2,26 @@ package com.thehub.reader
 
 import android.content.Context
 import android.content.Intent
-import android.graphics.Color as AndroidColor
 import android.net.Uri
 import android.os.Bundle
 import android.util.Log
 import androidx.activity.ComponentActivity
-import androidx.activity.SystemBarStyle
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
-import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
-import androidx.compose.animation.Crossfade
-import androidx.compose.runtime.collectAsState
-import androidx.compose.runtime.getValue
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.darkColorScheme
 import androidx.compose.ui.platform.LocalContext
 import androidx.documentfile.provider.DocumentFile
 import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.lifecycle.viewmodel.initializer
 import androidx.lifecycle.viewmodel.viewModelFactory
-import com.thehub.reader.library.ComicLibraryRepository
-import com.thehub.reader.model.AppScreen
+import com.thehub.reader.cache.AnalysisCache
 import com.thehub.reader.prefs.ReaderPreferences
+import java.io.File
 import com.thehub.reader.source.CbzComicPageSource
 import com.thehub.reader.source.DemoSampleComicSource
 import com.thehub.reader.ui.ComicReaderScreen
-import com.thehub.reader.ui.LibraryHubScreen
-import com.thehub.reader.ui.theme.LaTienditaTheme
 import com.thehub.reader.viewmodel.ReaderViewModel
 import com.thehub.reader.vision.ComicObjectDetector
 import com.thehub.reader.vision.CompositeComicObjectDetector
@@ -35,29 +29,23 @@ import com.thehub.reader.vision.HeuristicComicObjectDetector
 import com.thehub.reader.vision.LocalPageVisionAnalyzer
 import com.thehub.reader.vision.MlKitBubbleOcrEngine
 import com.thehub.reader.vision.TfliteComicObjectDetector
-import com.thehub.reader.vision.VisionDiskCache
 
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
-        enableEdgeToEdge(
-            statusBarStyle = SystemBarStyle.dark(AndroidColor.TRANSPARENT),
-            navigationBarStyle = SystemBarStyle.dark(AndroidColor.TRANSPARENT)
-        )
         super.onCreate(savedInstanceState)
 
         setContent {
             val context = LocalContext.current
             val appContext = context.applicationContext
-
+            // FIX: el ViewModel ahora vive en el ViewModelStore (sobrevive a la rotación
+            // y se limpia solo en onCleared), en vez de un remember{} que se perdía.
             val viewModel: ReaderViewModel = viewModel(
                 factory = viewModelFactory {
                     initializer {
                         ReaderViewModel(
                             initialSource = DemoSampleComicSource(),
                             prefs = ReaderPreferences(appContext),
-                            libraryRepo = ComicLibraryRepository(appContext),
-                            visionDiskCache = VisionDiskCache(appContext),
-                            appContext = appContext,
+                            analysisCache = AnalysisCache(File(appContext.cacheDir, "analysis")),
                             visionAnalyzer = LocalPageVisionAnalyzer(
                                 detector = buildDetector(appContext),
                                 ocrEngine = MlKitBubbleOcrEngine()
@@ -78,59 +66,22 @@ class MainActivity : ComponentActivity() {
                         )
                     }
                     val fileName = resolveDisplayName(context, uri) ?: "Cómic Local"
-                    viewModel.openComic(uriString = uri.toString()) { onProgress ->
-                        CbzComicPageSource.open(appContext, uri, fileName, onProgress)
-                    }
+                    // appContext: el ViewModel no debe retener la Activity.
+                    // La apertura (copia + índice del archivo) corre en IO dentro del ViewModel.
+                    viewModel.openComic { CbzComicPageSource.open(appContext, uri, fileName) }
                 }
             }
 
-            val state by viewModel.uiState.collectAsState()
-
-            LaTienditaTheme {
-                Crossfade(targetState = state.activeScreen, label = "rootScreen") { screen ->
-                    when (screen) {
-                        AppScreen.LIBRARY -> {
-                            LibraryHubScreen(
-                                state = state,
-                                onImportComicClick = { cbzPickerLauncher.launch(arrayOf("*/*")) },
-                                onOpenDemoClick = { viewModel.openDemoComic(DemoSampleComicSource()) },
-                                onOpenLibraryEntry = { entry ->
-                                    val uri = Uri.parse(entry.uriString)
-                                    viewModel.openComic(uriString = entry.uriString) { onProgress ->
-                                        CbzComicPageSource.open(appContext, uri, entry.title, onProgress)
-                                    }
-                                },
-                                onRemoveLibraryEntry = viewModel::onRemoveLibraryEntry,
-                                onDismissError = viewModel::onDismissError
-                            )
-                        }
-
-                        AppScreen.READER -> {
-                            ComicReaderScreen(
-                                state = state,
-                                onBackToLibrary = viewModel::onBackToLibrary,
-                                onAdvanceStep = viewModel::onAdvanceStep,
-                                onPreviousStep = viewModel::onPreviousStep,
-                                onToggleHud = viewModel::onToggleHud,
-                                onSetHudVisible = viewModel::onSetHudVisible,
-                                onToggleDirection = viewModel::onToggleDirection,
-                                onCycleViewMode = viewModel::onCycleViewMode,
-                                onToggleAutoPlay = viewModel::onToggleAutoPlay,
-                                onCycleAutoPlaySpeed = viewModel::onCycleAutoPlaySpeed,
-                                onToggleDebugOverlay = viewModel::onToggleDebugOverlay,
-                                onJumpToPage = viewModel::onJumpToPage,
-                                onScrubberPreview = viewModel::onScrubberPreview,
-                                onUpdateSettings = viewModel::onUpdateSettings,
-                                onDismissGestureHint = viewModel::onDismissGestureHint,
-                                onDismissError = viewModel::onDismissError,
-                                onPinchPause = viewModel::onPinchPause,
-                                onResumeFromPinch = viewModel::onResumeFromPinch,
-                                onAutoPlayTick = viewModel::onAutoPlayTick,
-                                onRequestHighResRegion = viewModel::onRequestHighResRegion
-                            )
-                        }
+            MaterialTheme(colorScheme = darkColorScheme()) {
+                ComicReaderScreen(
+                    viewModel = viewModel,
+                    onOpenCbzClick = {
+                        cbzPickerLauncher.launch(arrayOf("*/*"))
+                    },
+                    onLoadDemoClick = {
+                        viewModel.setComicSource(DemoSampleComicSource())
                     }
-                }
+                )
             }
         }
     }
@@ -140,6 +91,11 @@ private const val PANEL_MODEL_ASSET = "panel_detector.tflite"
 private const val BUBBLE_MODEL_ASSET = "bubble_detector.tflite"
 private const val LOG_TAG = "TheHub"
 
+/**
+ * Viñetas: panel_detector.tflite; globos: bubble_detector.tflite (ambos de 1 clase).
+ * Lo que falte lo cubre el detector heurístico, pero SOLO para esa etiqueta: así nunca
+ * aparecen globos duplicados o falsos del heurístico cuando ya hay modelo de globos.
+ */
 private fun buildDetector(appContext: Context): ComicObjectDetector {
     val panelModel = loadTfliteDetectorIfAvailable(appContext, PANEL_MODEL_ASSET, "panel")
     val bubbleModel = loadTfliteDetectorIfAvailable(appContext, BUBBLE_MODEL_ASSET, "bubble")

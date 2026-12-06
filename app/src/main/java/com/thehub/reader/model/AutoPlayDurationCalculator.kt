@@ -14,6 +14,7 @@ object AutoPlayDurationCalculator {
     fun calculateDurationMs(step: CameraStep, speed: AutoPlaySpeed): Long {
         val rawMs = when (step) {
             is CameraStep.FullPage -> COVER_OR_FULL_PAGE_MS
+            is CameraStep.HalfPage -> COVER_OR_FULL_PAGE_MS
 
             is CameraStep.PanelFocus -> {
                 if (step.hasBubbles) PANEL_WITH_BUBBLES_MS else SILENT_PANEL_MS

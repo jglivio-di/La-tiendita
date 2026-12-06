@@ -1,6 +1,11 @@
 package com.thehub.reader.ui
 
 import androidx.compose.animation.core.Animatable
+import kotlin.math.abs
+import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.graphics.PathOperation
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.animation.core.AnimationSpec
 import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.animateFloatAsState
@@ -17,15 +22,14 @@ import androidx.compose.foundation.gestures.calculatePan
 import androidx.compose.foundation.gestures.calculateZoom
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.size
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.State
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
@@ -46,13 +50,12 @@ import androidx.compose.ui.graphics.drawscope.DrawScope
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.clipPath
 import androidx.compose.ui.graphics.graphicsLayer
-import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.input.pointer.positionChange
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalDensity
-import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.toSize
@@ -62,13 +65,9 @@ import com.thehub.reader.model.ManualCameraTransform
 import com.thehub.reader.model.PageReaderUiState
 import com.thehub.reader.model.RawPoint
 import com.thehub.reader.model.ReaderMode
-import com.thehub.reader.model.ReaderSettings
 import com.thehub.reader.model.ReadingDirection
 import com.thehub.reader.render.HighResPatch
-import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
-import kotlinx.coroutines.launch
 import kotlin.math.min
 import kotlin.math.roundToInt
 
@@ -118,42 +117,17 @@ fun List<RawPoint>.toContainerPath(
     val path = Path()
     if (imageRect.isEmpty || size < 3) return path
 
-    var sumX = 0f
-    var sumY = 0f
-    for (pt in this) {
-        sumX += pt.x
-        sumY += pt.y
-    }
-    val cx = sumX / size
-    val cy = sumY / size
+    val cx = map { it.x }.average().toFloat()
+    val cy = map { it.y }.average().toFloat()
     val factor = 1f + expandRatio
 
-    val px = FloatArray(size)
-    val py = FloatArray(size)
-    for (i in 0 until size) {
-        val pt = this[i]
+    forEachIndexed { index, pt ->
         val nx = (cx + (pt.x - cx) * factor).coerceIn(0f, 1f)
         val ny = (cy + (pt.y - cy) * factor).coerceIn(0f, 1f)
-        px[i] = imageRect.left + nx * imageRect.width
-        py[i] = imageRect.top + ny * imageRect.height
-    }
+        val px = imageRect.left + nx * imageRect.width
+        val py = imageRect.top + ny * imageRect.height
 
-    if (size < 5) {
-        path.moveTo(px[0], py[0])
-        for (i in 1 until size) path.lineTo(px[i], py[i])
-        path.close()
-        return path
-    }
-
-    // Suavizado cuadrático cerrado por puntos medios para curvas orgánicas sin dientes de sierra al hacer zoom
-    val startMidX = (px[size - 1] + px[0]) * 0.5f
-    val startMidY = (py[size - 1] + py[0]) * 0.5f
-    path.moveTo(startMidX, startMidY)
-    for (i in 0 until size) {
-        val next = (i + 1) % size
-        val midX = (px[i] + px[next]) * 0.5f
-        val midY = (py[i] + py[next]) * 0.5f
-        path.quadraticTo(px[i], py[i], midX, midY)
+        if (index == 0) path.moveTo(px, py) else path.lineTo(px, py)
     }
     path.close()
     return path
@@ -188,6 +162,28 @@ fun computeCenteredCameraTransform(
     return safeZoom to pan
 }
 
+/**
+ * Región de una viñeta incluyendo sus globos: los globos suelen sobresalir del recuadro de la viñeta,
+ * y si la cámara o el recorte usan solo el recuadro, esos globos quedan cortados o desenfocados.
+ */
+private fun panelRegionBounds(steps: List<CameraStep>, panelId: Int): Rect? {
+    val panel = steps.filterIsInstance<CameraStep.PanelFocus>()
+        .firstOrNull { it.panelId == panelId }?.normalizedBounds ?: return null
+    var l = panel.left
+    var t = panel.top
+    var r = panel.right
+    var b = panel.bottom
+    for (s in steps) {
+        if (s is CameraStep.BubbleZoom && s.panelId == panelId) {
+            l = minOf(l, s.normalizedBounds.left)
+            t = minOf(t, s.normalizedBounds.top)
+            r = maxOf(r, s.normalizedBounds.right)
+            b = maxOf(b, s.normalizedBounds.bottom)
+        }
+    }
+    return Rect(l, t, r, b)
+}
+
 @Composable
 fun ComicReaderCanvas(
     pageBitmap: ImageBitmap,
@@ -195,19 +191,21 @@ fun ComicReaderCanvas(
     onAdvanceStep: () -> Unit,
     onPreviousStep: () -> Unit,
     onToggleHud: () -> Unit,
-    onDismissHint: () -> Unit,
     onPinchPause: (ManualCameraTransform) -> Unit,
     onResumeFromPinch: (advanceAfterResume: Boolean) -> Unit,
     onAutoPlayTick: (remainingMs: Long, progress: Float) -> Unit,
     onRequestHighResRegion: (Rect?, Int, Int, Long) -> Unit,
+    onSwipePage: (delta: Int) -> Unit,
     modifier: Modifier = Modifier
 ) {
-    val haptic = LocalHapticFeedback.current
-    val gestureScope = rememberCoroutineScope()
-
     var containerSize by remember { mutableStateOf(Size.Zero) }
     var manualScale by remember(state.pageIndex) { mutableFloatStateOf(1f) }
     var manualPan by remember(state.pageIndex) { mutableStateOf(Offset.Zero) }
+    // Vistazo: mantener presionado muestra la página completa; al soltar vuelve al paso actual
+    val peekFlag = remember { mutableStateOf(false) }
+    val tapGuard = remember { booleanArrayOf(false) }
+    val haptic = LocalHapticFeedback.current
+    val peekFull = peekFlag.value
 
     val imageSize = remember(pageBitmap) {
         Size(pageBitmap.width.toFloat(), pageBitmap.height.toFloat())
@@ -243,18 +241,22 @@ fun ComicReaderCanvas(
     val (guidedScale, guidedOffset) = remember(containerSize, imageRect, state.steps, state.currentStep) {
         when (val step = state.currentStep) {
             CameraStep.FullPage -> 1f to Offset.Zero
-            is CameraStep.PanelFocus -> computeCenteredCameraTransform(
+            is CameraStep.HalfPage -> computeCenteredCameraTransform(
                 containerSize = containerSize,
                 imageRect = imageRect,
                 normalizedTargetBounds = step.normalizedBounds,
+                desiredZoom = 4f,
+                fillFraction = 0.98f
+            )
+            is CameraStep.PanelFocus -> computeCenteredCameraTransform(
+                containerSize = containerSize,
+                imageRect = imageRect,
+                normalizedTargetBounds = panelRegionBounds(state.steps, step.panelId) ?: step.normalizedBounds,
                 desiredZoom = 2.0f,
                 fillFraction = 0.88f
             )
             is CameraStep.BubbleZoom -> {
-                val parentPanelBounds = state.steps
-                    .filterIsInstance<CameraStep.PanelFocus>()
-                    .firstOrNull { it.panelId == step.panelId }
-                    ?.normalizedBounds
+                val parentPanelBounds = panelRegionBounds(state.steps, step.panelId)
                 if (parentPanelBounds != null) {
                     computeCenteredCameraTransform(
                         containerSize = containerSize,
@@ -270,34 +272,27 @@ fun ComicReaderCanvas(
         }
     }
 
-    val rawTargetScale = if (isPausedByPinch) manualScale else guidedScale
-    val rawTargetOffset = if (isPausedByPinch) manualPan else guidedOffset
+    val rawTargetScale = if (isPausedByPinch) manualScale else if (peekFull) 1f else guidedScale
+    val rawTargetOffset = if (isPausedByPinch) manualPan else if (peekFull) Offset.Zero else guidedOffset
 
-    // Mientras pellizcamos usa snap() para mantener animatedScale sincronizado; al soltar
-    // con un tap vuelve a spring() para una transición elástica sin saltos bruscos.
     val scaleSpec: AnimationSpec<Float> =
-        if (state.reduceMotion || isPausedByPinch) {
-            snap()
-        } else {
-            spring(dampingRatio = 0.86f, stiffness = Spring.StiffnessMediumLow)
-        }
+        if (state.reduceMotion) snap() else spring(stiffness = Spring.StiffnessMediumLow)
     val offsetSpec: AnimationSpec<Offset> =
-        if (state.reduceMotion || isPausedByPinch) {
-            snap()
-        } else {
-            spring(dampingRatio = 0.86f, stiffness = Spring.StiffnessMediumLow)
-        }
+        if (state.reduceMotion) snap() else spring(stiffness = Spring.StiffnessMediumLow)
 
-    val animatedScaleState = animateFloatAsState(
+    val animatedScale by animateFloatAsState(
         targetValue = rawTargetScale,
         animationSpec = scaleSpec,
         label = "cameraScale"
     )
-    val animatedOffsetState = animateOffsetAsState(
+    val animatedOffset by animateOffsetAsState(
         targetValue = rawTargetOffset,
         animationSpec = offsetSpec,
         label = "cameraOffset"
     )
+
+    val activeScale = if (isPausedByPinch) manualScale else animatedScale
+    val activeOffset = if (isPausedByPinch) manualPan else animatedOffset
 
     val viewport = remember(containerSize, guidedScale, guidedOffset) {
         val cx = containerSize.width / 2f
@@ -311,7 +306,8 @@ fun ComicReaderCanvas(
         )
     }
 
-    // Dispara el renderizado HD bajo demanda (BitmapRegionDecoder / PdfRenderer)
+    // Dispara el renderizado HD bajo demanda (BitmapRegionDecoder) cada vez que se enfoca
+    // una viñeta, se agranda un globo o el usuario hace pinch-to-zoom (> 1.15x).
     LaunchedEffect(
         state.pageIndex,
         state.currentStep,
@@ -355,14 +351,15 @@ fun ComicReaderCanvas(
         } else {
             when (val step = state.currentStep) {
                 CameraStep.FullPage -> latestRequestHd(null, screenW, screenH, 0L)
+                is CameraStep.HalfPage -> latestRequestHd(step.normalizedBounds, screenW, screenH, 0L)
                 is CameraStep.PanelFocus -> {
-                    latestRequestHd(step.normalizedBounds, screenW, screenH, 0L)
+                    latestRequestHd(
+                        panelRegionBounds(state.steps, step.panelId) ?: step.normalizedBounds,
+                        screenW, screenH, 0L
+                    )
                 }
                 is CameraStep.BubbleZoom -> {
-                    val parentPanelBounds = state.steps
-                        .filterIsInstance<CameraStep.PanelFocus>()
-                        .firstOrNull { it.panelId == step.panelId }
-                        ?.normalizedBounds
+                    val parentPanelBounds = panelRegionBounds(state.steps, step.panelId)
                     val targetRect = if (parentPanelBounds != null) {
                         Rect(
                             left = minOf(parentPanelBounds.left, step.normalizedBounds.left),
@@ -373,100 +370,67 @@ fun ComicReaderCanvas(
                     } else {
                         step.normalizedBounds
                     }
-                    latestRequestHd(targetRect, (screenW * 2.2f).roundToInt(), (screenH * 2.2f).roundToInt(), 0L)
+                    latestRequestHd(targetRect, (screenW * 1.4f).roundToInt(), (screenH * 1.4f).roundToInt(), 0L)
                 }
             }
         }
     }
 
     val modeState = rememberUpdatedState(state.mode)
-    val directionState = rememberUpdatedState(state.direction)
-    val isAtEndState = rememberUpdatedState(
-        state.pageIndex + 1 >= state.totalPages && state.currentStepIndex + 1 >= state.steps.size
-    )
-    val cameraState = rememberUpdatedState(
-        if (isPausedByPinch) (manualScale to manualPan) else (animatedScaleState.value to animatedOffsetState.value)
-    )
+    val cameraState = rememberUpdatedState(activeScale to activeOffset)
     val containerState = rememberUpdatedState(containerSize)
     val imageRectState = rememberUpdatedState(imageRect)
     val onPinchPauseState = rememberUpdatedState(onPinchPause)
-
     val tapHandlerState = rememberUpdatedState<(Offset, IntSize) -> Unit> { tapOffset, size ->
-        if (state.showGestureHint) onDismissHint()
-        when (modeState.value) {
+        if (tapGuard[0]) {
+            tapGuard[0] = false   // el tap que cierra un vistazo no avanza el paso
+        } else when (modeState.value) {
             is ReaderMode.FreePinchPaused -> {
-                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                 manualScale = 1f
                 manualPan = Offset.Zero
-                onResumeFromPinch(false)
+                onResumeFromPinch(true)
             }
             else -> {
-                val isCenterZone = tapOffset.x in (size.width * 0.30f)..(size.width * 0.70f) &&
-                    tapOffset.y in (size.height * 0.28f)..(size.height * 0.72f)
-                val isLeftThird = tapOffset.x < size.width * 0.30f
-                val isRightThird = tapOffset.x > size.width * 0.70f
-
+                val isCenterZone = tapOffset.x in (size.width * 0.3f)..(size.width * 0.7f) &&
+                    tapOffset.y in (size.height * 0.35f)..(size.height * 0.65f)
+                val isLeftEdge = tapOffset.x < size.width * 0.18f
                 when {
                     isCenterZone -> onToggleHud()
-                    directionState.value == ReadingDirection.RTL -> {
-                        if (isRightThird) {
-                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                            onPreviousStep()
-                        } else {
-                            haptic.performHapticFeedback(
-                                if (isAtEndState.value) HapticFeedbackType.LongPress
-                                else HapticFeedbackType.TextHandleMove
-                            )
-                            onAdvanceStep()
-                        }
-                    }
-                    else -> {
-                        if (isLeftThird) {
-                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                            onPreviousStep()
-                        } else {
-                            haptic.performHapticFeedback(
-                                if (isAtEndState.value) HapticFeedbackType.LongPress
-                                else HapticFeedbackType.TextHandleMove
-                            )
-                            onAdvanceStep()
-                        }
-                    }
+                    isLeftEdge -> onPreviousStep()
+                    else -> onAdvanceStep()
                 }
             }
         }
     }
 
-    val doubleTapHandlerState = rememberUpdatedState<(Offset, IntSize) -> Unit> { tapOffset, _ ->
-        if (state.showGestureHint) onDismissHint()
-        haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-        if (modeState.value is ReaderMode.FreePinchPaused) {
-            manualScale = 1f
-            manualPan = Offset.Zero
-            onResumeFromPinch(false)
-        } else {
-            val container = containerState.value
-            val imgRect = imageRectState.value
-            val targetZoom = 2.35f
-            val center = Offset(container.width / 2f, container.height / 2f)
-            val rel = tapOffset - center
-            val rawPan = Offset(
-                x = -rel.x * (targetZoom - 1f),
-                y = -rel.y * (targetZoom - 1f)
-            )
-            val clampedPan = clampCameraOffset(rawPan, targetZoom, container, imgRect, null)
-            manualScale = targetZoom
-            manualPan = clampedPan
-            onPinchPauseState.value(ManualCameraTransform(targetZoom, clampedPan))
-        }
+    val swipeHandlerState = rememberUpdatedState<(Float) -> Unit> { dx ->
+        // LTR: deslizar hacia la izquierda avanza; RTL (manga): hacia la derecha
+        val goNext = if (state.direction == ReadingDirection.RTL) dx > 0f else dx < 0f
+        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+        onSwipePage(if (goNext) 1 else -1)
     }
 
     Box(
         modifier = modifier
             .fillMaxSize()
             .onSizeChanged { containerSize = it.toSize() }
+            .pointerInput(Unit) {
+                detectTapGestures(
+                    onPress = {
+                        tapGuard[0] = false
+                        tryAwaitRelease()
+                        peekFlag.value = false
+                    },
+                    onLongPress = {
+                        if (modeState.value !is ReaderMode.FreePinchPaused) {
+                            tapGuard[0] = true
+                            peekFlag.value = true
+                            haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                        }
+                    }
+                )
+            }
             .readerGestures(
-                scope = gestureScope,
                 getMode = { modeState.value },
                 getCamera = { cameraState.value },
                 getContainer = { containerState.value },
@@ -475,16 +439,11 @@ fun ComicReaderCanvas(
                     manualScale = scale
                     manualPan = offset
                 },
-                onEnterFree = { transform ->
-                    haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                    onPinchPauseState.value(transform)
-                },
+                onEnterFree = { transform -> onPinchPauseState.value(transform) },
                 onTap = { tapOffset, size -> tapHandlerState.value(tapOffset, size) },
-                onDoubleTap = { tapOffset, size -> doubleTapHandlerState.value(tapOffset, size) }
+                onSwipe = { dx -> swipeHandlerState.value(dx) }
             )
             .graphicsLayer {
-                val activeScale = if (isPausedByPinch) manualScale else animatedScaleState.value
-                val activeOffset = if (isPausedByPinch) manualPan else animatedOffsetState.value
                 scaleX = activeScale
                 scaleY = activeScale
                 translationX = activeOffset.x
@@ -497,38 +456,27 @@ fun ComicReaderCanvas(
             imageRect = imageRect,
             steps = state.steps,
             activeStep = state.currentStep,
-            isFocusActive = !isPausedByPinch,
+            isFocusActive = !isPausedByPinch && !peekFull,
             viewport = viewport,
-            settings = state.settings,
+            reduceMotion = state.reduceMotion,
             showDebugOverlay = state.showDebugOverlay
         )
     }
 }
 
 /**
- * Superpone un parche decodificado a resolución nativa 1:1 con alineación sub-píxel
- * mediante `graphicsLayer` y un crossfade suave de 120 ms para evitar saltos visuales.
+ * Superpone un parche decodificado a resolución nativa 1:1 en sus coordenadas exactas dentro
+ * de [imageRect], con filtrado bicúbico/alto (`FilterQuality.High`).
  */
 @Composable
 private fun HighResPatchLayer(
     patch: HighResPatch?,
-    imageRect: Rect,
-    reduceMotion: Boolean
+    imageRect: Rect
 ) {
     if (patch == null || imageRect.isEmpty) return
     val density = LocalDensity.current
     val dstRect = patch.normalizedRect.toContainerRect(imageRect)
     if (dstRect.width <= 1f || dstRect.height <= 1f) return
-
-    var visible by remember(patch) { mutableStateOf(reduceMotion) }
-    LaunchedEffect(patch, reduceMotion) {
-        visible = true
-    }
-    val patchAlphaState = animateFloatAsState(
-        targetValue = if (visible) 1f else 0f,
-        animationSpec = tween(durationMillis = if (reduceMotion) 0 else 120),
-        label = "hdPatchFade"
-    )
 
     val widthDp = with(density) { dstRect.width.toDp() }
     val heightDp = with(density) { dstRect.height.toDp() }
@@ -539,12 +487,8 @@ private fun HighResPatchLayer(
         contentScale = ContentScale.FillBounds,
         filterQuality = FilterQuality.High,
         modifier = Modifier
+            .offset { IntOffset(dstRect.left.roundToInt(), dstRect.top.roundToInt()) }
             .size(widthDp, heightDp)
-            .graphicsLayer {
-                translationX = dstRect.left
-                translationY = dstRect.top
-                alpha = patchAlphaState.value
-            }
     )
 }
 
@@ -557,13 +501,12 @@ fun ComicPageWithBubbleContour(
     activeStep: CameraStep,
     isFocusActive: Boolean,
     viewport: Rect,
-    settings: ReaderSettings,
+    reduceMotion: Boolean,
     showDebugOverlay: Boolean,
     modifier: Modifier = Modifier
 ) {
-    val reduceMotion = settings.reduceMotion
-    val focusAmountState: State<Float> = animateFloatAsState(
-        targetValue = if (isFocusActive && activeStep !is CameraStep.FullPage) 1f else 0f,
+    val focusAmount by animateFloatAsState(
+        targetValue = if (isFocusActive && activeStep !is CameraStep.FullPage && activeStep !is CameraStep.HalfPage) 1f else 0f,
         animationSpec = tween(durationMillis = if (reduceMotion) 0 else 280),
         label = "focusAmount"
     )
@@ -571,7 +514,7 @@ fun ComicPageWithBubbleContour(
     val activePanelId: Int? = when (activeStep) {
         is CameraStep.PanelFocus -> activeStep.panelId
         is CameraStep.BubbleZoom -> activeStep.panelId
-        CameraStep.FullPage -> null
+        CameraStep.FullPage, is CameraStep.HalfPage -> null
     }
     val panelBounds: Rect? = remember(steps, activePanelId) {
         activePanelId?.let { id ->
@@ -603,12 +546,12 @@ fun ComicPageWithBubbleContour(
     }
 
     Box(modifier = modifier.fillMaxSize()) {
-        // 1) Página base con blur dinámico (sin recomposiciones por frame)
+        // 1) Página base (con parche HD superpuesto cuando se hace zoom libre)
         Box(
             modifier = Modifier
                 .fillMaxSize()
                 .graphicsLayer {
-                    val radius = settings.blurRadiusDp.dp.toPx() * focusAmountState.value
+                    val radius = 9.dp.toPx() * focusAmount
                     renderEffect = if (radius > 0.5f) BlurEffect(radius, radius, TileMode.Clamp) else null
                 }
         ) {
@@ -620,20 +563,15 @@ fun ComicPageWithBubbleContour(
                 modifier = Modifier.fillMaxSize()
             )
             if (!isFocusActive) {
-                HighResPatchLayer(
-                    patch = highResPatch,
-                    imageRect = imageRect,
-                    reduceMotion = reduceMotion
-                )
+                HighResPatchLayer(patch = highResPatch, imageRect = imageRect)
             }
         }
 
         if (!imageRect.isEmpty) {
             Canvas(modifier = Modifier.fillMaxSize()) {
-                val fa = focusAmountState.value
-                if (fa > 0f) {
+                if (focusAmount > 0f) {
                     drawRect(
-                        color = Color.Black.copy(alpha = settings.dimIntensity * fa),
+                        color = Color.Black.copy(alpha = 0.42f * focusAmount),
                         topLeft = imageRect.topLeft,
                         size = imageRect.size
                     )
@@ -641,28 +579,37 @@ fun ComicPageWithBubbleContour(
             }
 
             // 2) Viñeta enfocada a resolución nativa 1:1
-            if (panelBounds != null) {
+            if (focusAmount > 0.01f && panelBounds != null) {
                 val panelRect = panelBounds.toContainerRect(imageRect)
+                // Recorte = viñeta ∪ contorno de sus globos: los que sobresalen quedan nítidos, no cortados
+                val density = LocalDensity.current
+                val panelClipPath = remember(panelRect, steps, activePanelId, imageRect) {
+                    var clip: Path = Path().apply {
+                        addRoundRect(RoundRect(panelRect, CornerRadius(with(density) { 4.dp.toPx() })))
+                    }
+                    for (s in steps) {
+                        if (s is CameraStep.BubbleZoom && s.panelId == activePanelId) {
+                            val bubblePath = s.normalizedPolygon.toContainerPath(imageRect, expandRatio = 0.04f)
+                            clip = Path.combine(PathOperation.Union, clip, bubblePath)
+                        }
+                    }
+                    clip
+                }
                 PopupRegion(
                     pageBitmap = pageBitmap,
                     highResPatch = highResPatch,
                     imageRect = imageRect,
                     targetScale = 1f,
-                    animProgress = { panelPop.value },
-                    amount = { focusAmountState.value },
+                    animProgress = panelPop.value,
+                    amount = focusAmount,
                     origin = panelRect.center,
-                    dimInside = if (activeStep is CameraStep.BubbleZoom) (settings.dimIntensity * 0.62f) else 0f,
-                    reduceMotion = reduceMotion,
-                    buildPath = {
-                        Path().apply {
-                            addRoundRect(RoundRect(panelRect, CornerRadius(4.dp.toPx())))
-                        }
-                    }
+                    dimInside = if (activeStep is CameraStep.BubbleZoom) 0.28f else 0f,
+                    buildPath = { panelClipPath }
                 )
             }
 
-            // 3) Globo agrandado con recorte orgánico v4.9 intacto y nitidez 1:1
-            if (activeStep is CameraStep.BubbleZoom) {
+            // 3) Globo agrandado a resolución nativa 1:1 sin pérdida de nitidez
+            if (focusAmount > 0.01f && activeStep is CameraStep.BubbleZoom) {
                 val bubbleRect = activeStep.normalizedBounds.toContainerRect(imageRect)
                 val margin = 0.05f * min(viewport.width, viewport.height)
                 val inset = Rect(
@@ -672,7 +619,7 @@ fun ComicPageWithBubbleContour(
                 val bw = bubbleRect.width.coerceAtLeast(1f)
                 val bh = bubbleRect.height.coerceAtLeast(1f)
                 val bubbleTargetScale =
-                    min(settings.bubbleMaxZoom, min(inset.width / bw, inset.height / bh)).coerceAtLeast(1f)
+                    min(2.15f, min(inset.width / bw, inset.height / bh)).coerceAtLeast(1f)
                 val halfW = bw * bubbleTargetScale / 2f
                 val halfH = bh * bubbleTargetScale / 2f
                 val targetCx = if (inset.width >= 2f * halfW) {
@@ -689,11 +636,10 @@ fun ComicPageWithBubbleContour(
                     imageRect = imageRect,
                     targetScale = bubbleTargetScale,
                     translation = bubbleShift,
-                    animProgress = { bubblePop.value },
-                    amount = { focusAmountState.value },
+                    animProgress = bubblePop.value,
+                    amount = focusAmount,
                     origin = bubbleRect.center,
                     dimInside = 0f,
-                    reduceMotion = reduceMotion,
                     buildPath = {
                         activeStep.normalizedPolygon.toContainerPath(
                             imageRect = imageRect,
@@ -724,7 +670,7 @@ fun ComicPageWithBubbleContour(
                                     style = Stroke(width = 2.dp.toPx())
                                 )
                             }
-                            CameraStep.FullPage -> Unit
+                            CameraStep.FullPage, is CameraStep.HalfPage -> Unit
                         }
                     }
                 }
@@ -739,26 +685,23 @@ private fun PopupRegion(
     highResPatch: HighResPatch?,
     imageRect: Rect,
     targetScale: Float,
-    animProgress: () -> Float,
-    amount: () -> Float,
+    animProgress: Float,
+    amount: Float,
     origin: Offset,
     dimInside: Float,
-    reduceMotion: Boolean,
     buildPath: DrawScope.() -> Path,
     translation: Offset = Offset.Zero
 ) {
+    val currentScale = 1f + (targetScale - 1f) * animProgress
     Box(
         modifier = Modifier
             .fillMaxSize()
             .graphicsLayer {
-                val p = animProgress()
-                val a = amount().coerceIn(0f, 1f)
-                val currentScale = 1f + (targetScale - 1f) * p
                 scaleX = currentScale
                 scaleY = currentScale
-                translationX = translation.x * p
-                translationY = translation.y * p
-                alpha = a
+                translationX = translation.x * animProgress
+                translationY = translation.y * animProgress
+                alpha = amount.coerceIn(0f, 1f)
                 transformOrigin = TransformOrigin(
                     pivotFractionX = if (size.width > 0f) origin.x / size.width else 0.5f,
                     pivotFractionY = if (size.height > 0f) origin.y / size.height else 0.5f
@@ -769,7 +712,6 @@ private fun PopupRegion(
             modifier = Modifier
                 .fillMaxSize()
                 .drawWithContent {
-                    if (amount() <= 0.01f) return@drawWithContent
                     val path = buildPath()
                     clipPath(path) { this@drawWithContent.drawContent() }
                 }
@@ -781,15 +723,10 @@ private fun PopupRegion(
                 filterQuality = FilterQuality.High,
                 modifier = Modifier.fillMaxSize()
             )
-            HighResPatchLayer(
-                patch = highResPatch,
-                imageRect = imageRect,
-                reduceMotion = reduceMotion
-            )
+            HighResPatchLayer(patch = highResPatch, imageRect = imageRect)
         }
         if (dimInside > 0f) {
             Canvas(modifier = Modifier.fillMaxSize()) {
-                if (amount() <= 0.01f) return@Canvas
                 val path = buildPath()
                 drawPath(path = path, color = Color.Black.copy(alpha = dimInside))
             }
@@ -799,10 +736,8 @@ private fun PopupRegion(
 
 private const val MIN_CAMERA_SCALE = 1f
 private const val MAX_CAMERA_SCALE = 4f
-private const val DOUBLE_TAP_WINDOW_MS = 185L
 
 private fun Modifier.readerGestures(
-    scope: CoroutineScope,
     getMode: () -> ReaderMode,
     getCamera: () -> Pair<Float, Offset>,
     getContainer: () -> Size,
@@ -810,15 +745,13 @@ private fun Modifier.readerGestures(
     onCamera: (scale: Float, offset: Offset) -> Unit,
     onEnterFree: (ManualCameraTransform) -> Unit,
     onTap: (Offset, IntSize) -> Unit,
-    onDoubleTap: (Offset, IntSize) -> Unit
+    onSwipe: (Float) -> Unit
 ): Modifier = pointerInput(Unit) {
     val touchSlop = viewConfiguration.touchSlop
-    var pendingTapJob: Job? = null
-    var lastTapPos = Offset.Zero
-
     awaitEachGesture {
         val down = awaitFirstDown(requireUnconsumed = false)
         val startPos = down.position
+        var lastPos = startPos
         var multiTouch = false
         var dragged = false
         var enteredFree = false
@@ -852,7 +785,6 @@ private fun Modifier.readerGestures(
 
             if (pressedCount >= 2) {
                 multiTouch = true
-                pendingTapJob?.cancel()
                 val zoom = event.calculateZoom()
                 val pan = event.calculatePan()
                 val centroid = event.calculateCentroid()
@@ -876,9 +808,9 @@ private fun Modifier.readerGestures(
             } else if (!multiTouch) {
                 val change = event.changes.firstOrNull()
                 if (change != null) {
+                    lastPos = change.position
                     if (!dragged && (change.position - startPos).getDistance() > touchSlop) {
                         dragged = true
-                        pendingTapJob?.cancel()
                     }
                     if (dragged) {
                         if (getMode() is ReaderMode.FreePinchPaused) {
@@ -898,19 +830,12 @@ private fun Modifier.readerGestures(
         } while (event.changes.any { it.pressed })
 
         if (!multiTouch && !dragged) {
-            val activeTap = pendingTapJob
-            if (activeTap != null && activeTap.isActive && (startPos - lastTapPos).getDistance() <= touchSlop * 4.5f) {
-                activeTap.cancel()
-                pendingTapJob = null
-                onDoubleTap(startPos, size)
-            } else {
-                activeTap?.cancel()
-                lastTapPos = startPos
-                pendingTapJob = scope.launch {
-                    delay(DOUBLE_TAP_WINDOW_MS)
-                    onTap(startPos, size)
-                }
-            }
+            onTap(startPos, size)
+        } else if (!multiTouch && dragged && getMode() !is ReaderMode.FreePinchPaused) {
+            // Swipe lateral rápido = cambio de página
+            val dx = lastPos.x - startPos.x
+            val dy = lastPos.y - startPos.y
+            if (abs(dx) > size.width * 0.22f && abs(dx) > 1.6f * abs(dy)) onSwipe(dx)
         }
     }
 }
