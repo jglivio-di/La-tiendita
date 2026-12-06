@@ -51,10 +51,10 @@ data class OrderedPageLayout(
 data class HalfLayout(val bounds: Rect, val panelIds: List<Int>)
 
 sealed interface CameraStep {
-    /** Mitad de una página doble (spread) ya dividida: la cámara encuadra solo esa mitad. */
-    data class HalfPage(val index: Int, val normalizedBounds: Rect) : CameraStep
-
     val index: Int
+
+    /** Mitad de una página doble (spread) ya dividida: la cámara encuadra solo esa mitad. */
+    data class HalfPage(override val index: Int, val normalizedBounds: Rect) : CameraStep
 
     data object FullPage : CameraStep {
         override val index: Int = 0
