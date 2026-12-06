@@ -1,11 +1,16 @@
 package com.thehub.reader.prefs
 
 import android.content.Context
+import com.thehub.reader.model.AutoPlaySpeed
+import com.thehub.reader.model.ReaderSettings
+import com.thehub.reader.model.ViewStyleMode
 
 /**
  * Preferencias livianas del lector (SharedPreferences, sin dependencias nuevas):
- *  - reduceMotion: sin animaciones de cámara ni "pop" (útil en pantallas NXTPAPER / e-ink).
- *  - última página leída por cómic.
+ *  - ajustes de lectura (oscurecimiento, desenfoque, zoom de globos, velocidad auto-play, brillo, animaciones)
+ *  - modo de vista (Guiado / Viñetas / Página)
+ *  - onboarding gestual mostrado
+ *  - última página leída por cómic
  */
 class ReaderPreferences(context: Context) {
 
@@ -18,6 +23,44 @@ class ReaderPreferences(context: Context) {
             sp.edit().putBoolean(KEY_REDUCE_MOTION, value).apply()
         }
 
+    var hasSeenGestureHint: Boolean
+        get() = sp.getBoolean(KEY_SEEN_GESTURE_HINT, false)
+        set(value) {
+            sp.edit().putBoolean(KEY_SEEN_GESTURE_HINT, value).apply()
+        }
+
+    var viewMode: ViewStyleMode
+        get() = runCatching {
+            ViewStyleMode.valueOf(sp.getString(KEY_VIEW_MODE, ViewStyleMode.GUIDED.name) ?: ViewStyleMode.GUIDED.name)
+        }.getOrDefault(ViewStyleMode.GUIDED)
+        set(value) {
+            sp.edit().putString(KEY_VIEW_MODE, value.name).apply()
+        }
+
+    fun loadSettings(): ReaderSettings {
+        val speedName = sp.getString(KEY_AUTO_SPEED, AutoPlaySpeed.NORMAL.name) ?: AutoPlaySpeed.NORMAL.name
+        val speed = runCatching { AutoPlaySpeed.valueOf(speedName) }.getOrDefault(AutoPlaySpeed.NORMAL)
+        return ReaderSettings(
+            dimIntensity = sp.getFloat(KEY_DIM_INTENSITY, 0.45f).coerceIn(0.1f, 0.8f),
+            blurRadiusDp = sp.getFloat(KEY_BLUR_RADIUS, 9f).coerceIn(0f, 18f),
+            defaultAutoPlaySpeed = speed,
+            bubbleMaxZoom = sp.getFloat(KEY_BUBBLE_MAX_ZOOM, 2.15f).coerceIn(1.3f, 2.6f),
+            readerBrightness = sp.getFloat(KEY_READER_BRIGHTNESS, -1f),
+            reduceMotion = reduceMotion
+        )
+    }
+
+    fun saveSettings(settings: ReaderSettings) {
+        sp.edit()
+            .putFloat(KEY_DIM_INTENSITY, settings.dimIntensity.coerceIn(0.1f, 0.8f))
+            .putFloat(KEY_BLUR_RADIUS, settings.blurRadiusDp.coerceIn(0f, 18f))
+            .putString(KEY_AUTO_SPEED, settings.defaultAutoPlaySpeed.name)
+            .putFloat(KEY_BUBBLE_MAX_ZOOM, settings.bubbleMaxZoom.coerceIn(1.3f, 2.6f))
+            .putFloat(KEY_READER_BRIGHTNESS, settings.readerBrightness)
+            .putBoolean(KEY_REDUCE_MOTION, settings.reduceMotion)
+            .apply()
+    }
+
     fun lastPage(comicId: String, pageCount: Int): Int =
         sp.getInt(positionKey(comicId, pageCount), 0)
             .coerceIn(0, (pageCount - 1).coerceAtLeast(0))
@@ -26,34 +69,24 @@ class ReaderPreferences(context: Context) {
         sp.edit().putInt(positionKey(comicId, pageCount), page).apply()
     }
 
-    var splitSpreads: Boolean
-        get() = sp.getBoolean(KEY_SPLIT_SPREADS, true)
-        set(value) {
-            sp.edit().putBoolean(KEY_SPLIT_SPREADS, value).apply()
-        }
+    fun lastStep(comicId: String, pageCount: Int): Int =
+        sp.getInt(stepKey(comicId, pageCount), 0).coerceAtLeast(0)
 
-    /** Guarda página Y paso exacto dentro de la página. */
-    fun savePosition(comicId: String, pageCount: Int, page: Int, step: Int) {
-        sp.edit()
-            .putInt(positionKey(comicId, pageCount), page)
-            .putInt(stepKey(comicId, pageCount), step)
-            .apply()
+    fun saveLastStep(comicId: String, pageCount: Int, step: Int) {
+        sp.edit().putInt(stepKey(comicId, pageCount), step.coerceAtLeast(0)).apply()
     }
 
-    /** Paso guardado, solo si corresponde a [page] (si no, null). */
-    fun lastStep(comicId: String, pageCount: Int, page: Int): Int? {
-        val savedPage = sp.getInt(positionKey(comicId, pageCount), -1)
-        val key = stepKey(comicId, pageCount)
-        return if (savedPage == page && sp.contains(key)) sp.getInt(key, 0) else null
-    }
-
-    private fun stepKey(comicId: String, pageCount: Int) = "step_${comicId.hashCode()}_$pageCount"
-
-    // La cantidad de páginas ayuda a no confundir dos archivos con la misma ruta/hash.
     private fun positionKey(comicId: String, pageCount: Int) = "pos_${comicId.hashCode()}_$pageCount"
+    private fun stepKey(comicId: String, pageCount: Int) = "step_${comicId.hashCode()}_$pageCount"
 
     private companion object {
         const val KEY_REDUCE_MOTION = "reduce_motion"
-        const val KEY_SPLIT_SPREADS = "split_spreads"
+        const val KEY_SEEN_GESTURE_HINT = "seen_gesture_hint"
+        const val KEY_VIEW_MODE = "view_mode"
+        const val KEY_DIM_INTENSITY = "dim_intensity"
+        const val KEY_BLUR_RADIUS = "blur_radius"
+        const val KEY_AUTO_SPEED = "auto_speed"
+        const val KEY_BUBBLE_MAX_ZOOM = "bubble_max_zoom"
+        const val KEY_READER_BRIGHTNESS = "reader_brightness"
     }
 }
