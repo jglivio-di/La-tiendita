@@ -10,7 +10,15 @@ enum class ReadingDirection { LTR, RTL }
 enum class ViewStyleMode(val label: String) {
     GUIDED("Guiado"),
     PANELS_ONLY("Viñetas"),
-    FULL_PAGE("Página")
+    FULL_PAGE("Página"),
+    WEBTOON("Webtoon");
+
+    fun next(): ViewStyleMode = when (this) {
+        GUIDED -> PANELS_ONLY
+        PANELS_ONLY -> FULL_PAGE
+        FULL_PAGE -> WEBTOON
+        WEBTOON -> GUIDED
+    }
 }
 
 enum class AutoPlaySpeed(val multiplier: Float, val label: String) {
@@ -32,7 +40,9 @@ data class ReaderSettings(
     val bubbleMaxZoom: Float = 2.15f,
     /** Valor < 0f usa el brillo automático/del sistema; 0.05f..1.0f fija brillo propio del lector. */
     val readerBrightness: Float = -1f,
-    val reduceMotion: Boolean = false
+    val reduceMotion: Boolean = false,
+    /** Separación vertical entre páginas en modo Webtoon (0 dp = tira continua sin cortes). */
+    val webtoonPageGapDp: Float = 0f
 )
 
 enum class AppScreen { LIBRARY, READER }

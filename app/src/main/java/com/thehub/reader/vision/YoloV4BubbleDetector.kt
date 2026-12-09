@@ -23,22 +23,19 @@ import java.nio.ByteOrder
 import java.nio.MappedByteBuffer
 import java.nio.channels.FileChannel
 import java.util.concurrent.atomic.AtomicBoolean
+import kotlin.math.exp
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.roundToInt
 
 /**
  * Detector especializado para modelos YOLOv4 / YOLOv4-tiny exportados a TensorFlow Lite
- * (por ejemplo `yolo_seeneva.tflite` entrenado sobre Seeneva / Manga109 para globos de texto).
+ * (`yolo_seeneva.tflite` entrenado sobre Seeneva / Manga109 para globos de texto).
  *
  * Soporta automáticamente las variantes habituales de exportación YOLOv4 TFLite:
- *  1. Salida única `[1, N, 4 + C]` (coords + scores por clase) o `[1, N, 5 + C]` (con objectness).
+ *  1. Salida única `[1, N, 4 + C]` / `[1, N, 5 + C]` o transpuesta `[1, 4 + C, N]` / `[1, 5 + C, N]`.
  *  2. Dos tensores de salida: `boxes` `[1, N, 1, 4]` o `[1, N, 4]` y `scores` `[1, N, C]`.
  *  3. Cuatro tensores estilo TFLite Detection PostProcess (`boxes`, `classes`, `scores`, `count`).
- *
- * Las coordenadas de salida pueden venir como `[ymin, xmin, ymax, xmax]` o `[cx, cy, w, h]`,
- * tanto normalizadas (`0..1`) como en píxeles de entrada (`0..inputW/H`), y se proyectan fuera
- * del letterbox hacia coordenadas normalizadas `[0, 1]` de la página original.
  */
 class YoloV4BubbleDetector(
     model: MappedByteBuffer,
@@ -60,8 +57,11 @@ class YoloV4BubbleDetector(
 
     private sealed interface OutputLayout {
         data class SingleTensor(
+            val outDim1: Int,
+            val outDim2: Int,
             val numBoxes: Int,
             val stride: Int,
+            val channelsFirst: Boolean,
             val hasObjectness: Boolean
         ) : OutputLayout
 
@@ -93,7 +93,8 @@ class YoloV4BubbleDetector(
     private val byteInput: ByteArray
     private val letterboxBitmap: Bitmap
     private val letterboxCanvas: Canvas
-    private val letterboxPaint = Paint(Paint.FILTER_BITMAP_FLAG)
+    private val letterboxDstRect = RectF()
+    private val letterboxPaint = Paint(Paint.FILTER_BITMAP_FLAG or Paint.DITHER_FLAG)
 
     // Buffers de salida reutilizables según layout
     private var singleOutBuffer: Array<Array<FloatArray>>? = null
@@ -173,21 +174,36 @@ class YoloV4BubbleDetector(
                 require(shape.size == 3 && shape[0] == 1) {
                     "YOLOv4 salida única no soportada: ${shape.toList()}"
                 }
-                val numBoxes = shape[1]
-                val stride = shape[2]
+                val d1 = shape[1]
+                val d2 = shape[2]
                 val c = labels.size
+                val chFirst = when {
+                    (d1 == 4 + c || d1 == 5 + c) && (d2 != 4 + c && d2 != 5 + c) -> true
+                    (d2 == 4 + c || d2 == 5 + c) && (d1 != 4 + c && d1 != 5 + c) -> false
+                    else -> d1 < d2
+                }
+                val stride = if (chFirst) d1 else d2
+                val numBoxes = if (chFirst) d2 else d1
                 val hasObj = when (stride) {
                     4 + c -> false
                     5 + c -> true
                     else -> stride > 5
                 }
-                OutputLayout.SingleTensor(numBoxes = numBoxes, stride = stride, hasObjectness = hasObj)
+                OutputLayout.SingleTensor(
+                    outDim1 = d1,
+                    outDim2 = d2,
+                    numBoxes = numBoxes,
+                    stride = stride,
+                    channelsFirst = chFirst,
+                    hasObjectness = hasObj
+                )
             }
 
             2 -> {
                 val s0 = itp.getOutputTensor(0).shape()
                 val s1 = itp.getOutputTensor(1).shape()
-                val is0Boxes = (s0.size == 4 && s0[3] == 4) || (s0.size == 3 && s0[2] == 4 && s1.size == 3 && s1[2] != 4)
+                val is0Boxes = (s0.size == 4 && s0[3] == 4) ||
+                    (s0.size == 3 && s0[2] == 4 && s1.size == 3 && s1[2] != 4)
                 val boxesIdx = if (is0Boxes) 0 else 1
                 val scoresIdx = 1 - boxesIdx
                 val bShape = itp.getOutputTensor(boxesIdx).shape()
@@ -219,7 +235,7 @@ class YoloV4BubbleDetector(
     private fun allocateOutputBuffers(layout: OutputLayout) {
         when (layout) {
             is OutputLayout.SingleTensor -> {
-                singleOutBuffer = Array(1) { Array(layout.numBoxes) { FloatArray(layout.stride) } }
+                singleOutBuffer = Array(1) { Array(layout.outDim1) { FloatArray(layout.outDim2) } }
             }
             is OutputLayout.DualTensor -> {
                 if (layout.boxesRank4) {
@@ -310,20 +326,11 @@ class YoloV4BubbleDetector(
         val padX = (inputW - newW) / 2f
         val padY = (inputH - newH) / 2f
 
-        val scaled = Bitmap.createScaledBitmap(src, newW, newH, true)
-        try {
-            // Darknet YOLOv4 usa relleno neutro 128
-            letterboxCanvas.drawColor(Color.rgb(128, 128, 128))
-            letterboxCanvas.drawBitmap(
-                scaled,
-                null,
-                RectF(padX, padY, padX + newW, padY + newH),
-                letterboxPaint
-            )
-            letterboxBitmap.getPixels(pixels, 0, inputW, 0, 0, inputW, inputH)
-        } finally {
-            if (scaled !== src) scaled.recycle()
-        }
+        letterboxDstRect.set(padX, padY, padX + newW, padY + newH)
+        // Darknet YOLOv4 usa relleno neutro 128; dibujamos directo sin bitmap intermedio.
+        letterboxCanvas.drawColor(Color.rgb(128, 128, 128))
+        letterboxCanvas.drawBitmap(src, null, letterboxDstRect, letterboxPaint)
+        letterboxBitmap.getPixels(pixels, 0, inputW, 0, 0, inputW, inputH)
 
         val n = inputW * inputH
         inputBuffer.rewind()
@@ -383,8 +390,15 @@ class YoloV4BubbleDetector(
 
     private class Scored(val classId: Int, val score: Float, val box: Rect)
 
+    private fun normalizeProbability(raw: Float): Float =
+        if (raw < 0f || raw > 1.001f) {
+            1f / (1f + exp(-raw.coerceIn(-20f, 20f)))
+        } else {
+            raw
+        }
+
     private fun decodeSingleTensor(
-        rows: Array<FloatArray>,
+        raw: Array<FloatArray>,
         layout: OutputLayout.SingleTensor,
         lb: Letterbox,
         srcW: Int,
@@ -394,23 +408,27 @@ class YoloV4BubbleDetector(
         val usableClasses = min(labels.size, layout.stride - scoreStart)
         if (usableClasses <= 0) return emptyList()
 
+        fun value(channel: Int, i: Int): Float =
+            if (layout.channelsFirst) raw[channel][i] else raw[i][channel]
+
         val candidates = ArrayList<RawCandidate>()
         for (i in 0 until layout.numBoxes) {
-            val row = rows[i]
-            val obj = if (layout.hasObjectness) row[4] else 1f
+            val obj = if (layout.hasObjectness) normalizeProbability(value(4, i)) else 1f
             if (layout.hasObjectness && obj < scoreThreshold * 0.5f) continue
 
             var bestClass = -1
             var bestScore = 0f
             for (c in 0 until usableClasses) {
-                val s = row[scoreStart + c] * obj
+                val s = normalizeProbability(value(scoreStart + c, i)) * obj
                 if (s > bestScore) {
                     bestScore = s
                     bestClass = c
                 }
             }
             if (bestClass >= 0 && bestScore >= scoreThreshold) {
-                candidates.add(RawCandidate(row[0], row[1], row[2], row[3], bestClass, bestScore))
+                candidates.add(
+                    RawCandidate(value(0, i), value(1, i), value(2, i), value(3, i), bestClass, bestScore)
+                )
             }
         }
         return projectAndNms(candidates, lb, srcW, srcH, defaultCornerYxyx = false)
@@ -431,7 +449,7 @@ class YoloV4BubbleDetector(
             var bestClass = -1
             var bestScore = 0f
             for (c in 0 until usableClasses) {
-                val s = scRow[c]
+                val s = normalizeProbability(scRow[c])
                 if (s > bestScore) {
                     bestScore = s
                     bestClass = c
@@ -458,7 +476,7 @@ class YoloV4BubbleDetector(
         val limit = count.coerceIn(0, maxOut)
         val candidates = ArrayList<RawCandidate>(limit)
         for (i in 0 until limit) {
-            val s = scores[i]
+            val s = normalizeProbability(scores[i])
             val cid = classes[i].roundToInt()
             if (s >= scoreThreshold && cid in labels.indices) {
                 val b = boxes[i]
@@ -541,8 +559,6 @@ class YoloV4BubbleDetector(
         candidates: List<RawCandidate>,
         defaultCornerYxyx: Boolean
     ): BoxEncoding {
-        // En [ymin, xmin, ymax, xmax] o [xmin, ymin, xmax, ymax] casi siempre v2 > v0 y v3 > v1,
-        // mientras que en [cx, cy, w, h] el ancho/alto de un globo suele ser menor que su centro.
         val cornerLikeRatio = candidates.count { it.v2 > it.v0 && it.v3 > it.v1 }.toFloat() / candidates.size
         return when {
             defaultCornerYxyx && cornerLikeRatio >= 0.75f -> BoxEncoding.CORNER_YXYX

@@ -7,10 +7,10 @@ import com.thehub.reader.model.ViewStyleMode
 
 /**
  * Preferencias livianas del lector (SharedPreferences, sin dependencias nuevas):
- *  - ajustes de lectura (oscurecimiento, desenfoque, zoom de globos, velocidad auto-play, brillo, animaciones)
- *  - modo de vista (Guiado / Viñetas / Página)
+ *  - ajustes de lectura (oscurecimiento, desenfoque, zoom de globos, velocidad auto-play, brillo, animaciones, separación Webtoon)
+ *  - modo de vista (Guiado / Viñetas / Página / Webtoon)
  *  - onboarding gestual mostrado
- *  - última página leída por cómic
+ *  - última página y paso leído por cómic
  */
 class ReaderPreferences(context: Context) {
 
@@ -46,7 +46,8 @@ class ReaderPreferences(context: Context) {
             defaultAutoPlaySpeed = speed,
             bubbleMaxZoom = sp.getFloat(KEY_BUBBLE_MAX_ZOOM, 2.15f).coerceIn(1.3f, 2.6f),
             readerBrightness = sp.getFloat(KEY_READER_BRIGHTNESS, -1f),
-            reduceMotion = reduceMotion
+            reduceMotion = reduceMotion,
+            webtoonPageGapDp = sp.getFloat(KEY_WEBTOON_PAGE_GAP, 0f).coerceIn(0f, 24f)
         )
     }
 
@@ -58,6 +59,7 @@ class ReaderPreferences(context: Context) {
             .putFloat(KEY_BUBBLE_MAX_ZOOM, settings.bubbleMaxZoom.coerceIn(1.3f, 2.6f))
             .putFloat(KEY_READER_BRIGHTNESS, settings.readerBrightness)
             .putBoolean(KEY_REDUCE_MOTION, settings.reduceMotion)
+            .putFloat(KEY_WEBTOON_PAGE_GAP, settings.webtoonPageGapDp.coerceIn(0f, 24f))
             .apply()
     }
 
@@ -88,5 +90,6 @@ class ReaderPreferences(context: Context) {
         const val KEY_AUTO_SPEED = "auto_speed"
         const val KEY_BUBBLE_MAX_ZOOM = "bubble_max_zoom"
         const val KEY_READER_BRIGHTNESS = "reader_brightness"
+        const val KEY_WEBTOON_PAGE_GAP = "webtoon_page_gap"
     }
 }

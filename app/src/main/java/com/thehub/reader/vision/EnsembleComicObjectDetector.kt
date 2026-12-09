@@ -1,8 +1,10 @@
 package com.thehub.reader.vision
 
 import android.graphics.Bitmap
+import android.util.Log
 import androidx.compose.ui.geometry.Rect
 import com.thehub.reader.model.ReadingDirection
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
@@ -12,21 +14,10 @@ import kotlin.math.min
 
 /**
  * Estrategia de fusión multi-modelo (Ensemble + Weighted Boxes Fusion + Supresión de Duplicados)
- * diseñada para combinar varios detectores TFLite (por ejemplo:
+ * diseñada para combinar varios detectores TFLite:
  *  - `panel_detector.tflite` + `manga-panel-detector-yolo26n.tflite` para viñetas
- *  - `bubble_detector.tflite` + `yolo_seeneva.tflite` para globos de texto)
+ *  - `bubble_detector.tflite` + `yolo_seeneva.tflite` para globos de texto
  * sin duplicar jamás pasos de cámara (`CameraStep`).
- *
- * Cómo evita pasos duplicados:
- *  1. Ejecuta los detectores en paralelo y etiqueta cada detección con el peso del modelo y la
- *     dirección de lectura activa (`LTR` cómic occidental vs `RTL` manga).
- *  2. **Weighted Boxes Fusion (WBF):** Agrupa detecciones de la misma clase cuyo `IoU >= fusionIouThreshold`
- *     y calcula un único rectángulo promediado por `confianza * pesoModelo`, recompensando el
- *     consenso entre modelos distintos (`consensusBonus`) y manteniendo detecciones sólidas de
- *     un solo modelo cuando el otro no las vio.
- *  3. **Pasada secundaria NMS + Contención:** Elimina cajas residuales con `IoU >= secondaryIouThreshold`
- *     o cajas anidadas redundantes (`containment >= containmentThreshold` con área comparable),
- *     garantizando que una misma viñeta o globo nunca produzca dos encuadres consecutivos.
  */
 class EnsembleComicObjectDetector(
     private val entries: List<ModelEntry>,
@@ -63,7 +54,6 @@ class EnsembleComicObjectDetector(
 
     private class FusionCluster(first: WeightedDetection) {
         val label: String = first.label
-        private val members = mutableListOf(first)
         private val modelIndices = mutableSetOf(first.modelIndex)
 
         private var sumWeight = first.weightedScore.coerceAtLeast(1e-4f)
@@ -77,7 +67,6 @@ class EnsembleComicObjectDetector(
             private set
 
         fun add(det: WeightedDetection) {
-            members.add(det)
             modelIndices.add(det.modelIndex)
             val w = det.weightedScore.coerceAtLeast(1e-4f)
             sumWeight += w
@@ -106,8 +95,6 @@ class EnsembleComicObjectDetector(
             val adjusted = if (distinctPeers > 0) {
                 (baseConfidence * (1f + consensusBonusPerPeer * distinctPeers)).coerceIn(0f, 1f)
             } else if (totalModelsForLabel > 1) {
-                // Si hay 2+ modelos para esa clase y solo 1 detectó la caja, aplicamos un factor
-                // suave para filtrar ruido débil sin perder detecciones genuinas de alta confianza.
                 (baseConfidence * singleModelScale).coerceIn(0f, 1f)
             } else {
                 baseConfidence.coerceIn(0f, 1f)
@@ -129,19 +116,28 @@ class EnsembleComicObjectDetector(
                 async {
                     val weight = entry.weightFor(direction)
                     if (weight <= 0f) return@async emptyList()
-                    entry.detector.detectObjects(bitmap)
-                        .filter { det ->
-                            entry.allowedLabels.any { it.equals(det.label, ignoreCase = true) }
-                        }
-                        .map { det ->
-                            WeightedDetection(
-                                modelIndex = idx,
-                                label = det.label.lowercase(),
-                                rawConfidence = det.confidence,
-                                modelWeight = weight,
-                                box = det.normalizedBox
-                            )
-                        }
+                    try {
+                        entry.detector.detectObjects(bitmap)
+                            .filter { det ->
+                                det.normalizedBox.width > 0.002f &&
+                                    det.normalizedBox.height > 0.002f &&
+                                    entry.allowedLabels.any { it.equals(det.label, ignoreCase = true) }
+                            }
+                            .map { det ->
+                                WeightedDetection(
+                                    modelIndex = idx,
+                                    label = det.label.lowercase(),
+                                    rawConfidence = det.confidence,
+                                    modelWeight = weight,
+                                    box = det.normalizedBox
+                                )
+                            }
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: Exception) {
+                        Log.w(TAG, "Detector ${entry.id} falló en página; continuando con el resto", e)
+                        emptyList()
+                    }
                 }
             }.awaitAll()
         }
@@ -195,11 +191,6 @@ class EnsembleComicObjectDetector(
         }
     }
 
-    /**
-     * Segunda pasada de limpieza: evita que dos cajas fusionadas que aún se solapan mucho
-     * (por ejemplo, una caja un poco más amplia del modelo de manga y otra más ajustada del
-     * modelo occidental) generen pasos de cámara duplicados.
-     */
     private fun suppressResidualDuplicates(
         detections: List<RawObjectDetection>
     ): List<RawObjectDetection> {
@@ -240,5 +231,9 @@ class EnsembleComicObjectDetector(
         entries.map { it.detector }
             .distinct()
             .forEach { (it as? Closeable)?.close() }
+    }
+
+    private companion object {
+        const val TAG = "EnsembleDetector"
     }
 }

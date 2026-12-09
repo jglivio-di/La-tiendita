@@ -8,7 +8,6 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.thehub.reader.library.ComicLibraryRepository
 import com.thehub.reader.model.AppScreen
-import com.thehub.reader.model.AutoPlaySpeed
 import com.thehub.reader.model.CameraStep
 import com.thehub.reader.model.CameraStepIterator
 import com.thehub.reader.model.DetectedBubble
@@ -38,6 +37,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import java.util.concurrent.ConcurrentHashMap
 
 interface ComicPageSource {
     val title: String
@@ -65,6 +65,7 @@ class ReaderViewModel(
     private val libraryRepo: ComicLibraryRepository? = null,
     private val visionDiskCache: VisionDiskCache? = null,
     appContext: Context? = null,
+    private val onSourceChanged: ((String) -> Unit)? = null,
     private val onDirectionChanged: ((ReadingDirection) -> Unit)? = null
 ) : ViewModel() {
 
@@ -84,7 +85,8 @@ class ReaderViewModel(
             CachedPageVisionAnalyzer(
                 delegate = visionAnalyzer,
                 diskCache = visionDiskCache,
-                fingerprintProvider = { pageSource.fingerprint }
+                fingerprintProvider = { pageSource.fingerprint },
+                directionProvider = { _uiState.value.direction }
             )
         }
 
@@ -102,15 +104,20 @@ class ReaderViewModel(
 
     private val pageDetectionsCache = LruCache<Int, Pair<List<DetectedPanel>, List<DetectedBubble>>>(24)
     private val pageBitmapCache = mutableMapOf<Int, ImageBitmap>()
+    private val webtoonBitmapCache = LruCache<Int, ImageBitmap>(7)
+    private val pageAspectRatios = ConcurrentHashMap<Int, Float>()
     private val thumbnailCache = LruCache<Int, ImageBitmap>(16)
 
     private var loadJob: Job? = null
     private var openJob: Job? = null
     private var prefetchJob: Job? = null
+    private var webtoonPrefetchJob: Job? = null
+    private var webtoonSaveJob: Job? = null
     private var regionJob: Job? = null
     private var previewJob: Job? = null
 
     init {
+        onSourceChanged?.invoke(pageSource.fingerprint)
         onDirectionChanged?.invoke(pageSource.defaultDirection)
         viewModelScope.launch {
             val items = libraryRepo?.getAll().orEmpty()
@@ -159,10 +166,14 @@ class ReaderViewModel(
     fun setComicSource(newSource: ComicPageSource, persistToLibrary: Boolean = false) {
         loadJob?.cancel()
         prefetchJob?.cancel()
+        webtoonPrefetchJob?.cancel()
+        webtoonSaveJob?.cancel()
         regionJob?.cancel()
         previewJob?.cancel()
         pageDetectionsCache.evictAll()
         pageBitmapCache.clear()
+        webtoonBitmapCache.evictAll()
+        pageAspectRatios.clear()
         thumbnailCache.evictAll()
         regionRenderer.clear()
 
@@ -170,6 +181,7 @@ class ReaderViewModel(
         pageSource = newSource
         if (oldSource !== newSource) oldSource.close()
 
+        onSourceChanged?.invoke(newSource.fingerprint)
         onDirectionChanged?.invoke(newSource.defaultDirection)
         modeState = ReaderModeState.GuidedState
         stepIterator.replaceSteps(listOf(CameraStep.FullPage), preserveIndex = false)
@@ -223,15 +235,22 @@ class ReaderViewModel(
             }
         }
 
-        loadPage(initialPageIndex = startPage, startAtLastStep = false, restoredStepIndex = startStep)
+        if (savedViewMode == ViewStyleMode.WEBTOON) {
+            prefetchWebtoonWindow(startPage)
+        } else {
+            loadPage(initialPageIndex = startPage, startAtLastStep = false, restoredStepIndex = startStep)
+        }
     }
 
     fun onBackToLibrary() {
         loadJob?.cancel()
         prefetchJob?.cancel()
+        webtoonPrefetchJob?.cancel()
+        webtoonSaveJob?.cancel()
         regionJob?.cancel()
         previewJob?.cancel()
         pageBitmapCache.clear()
+        webtoonBitmapCache.evictAll()
         thumbnailCache.evictAll()
         regionRenderer.clear()
         modeState = ReaderModeState.GuidedState
@@ -322,6 +341,7 @@ class ReaderViewModel(
             delay(55L)
             val thumb = pageSource.loadThumbnailBitmap(target, 220)
                 ?: pageBitmapCache[target]
+                ?: webtoonBitmapCache.get(target)
             if (thumb != null) {
                 thumbnailCache.put(target, thumb)
             }
@@ -334,27 +354,58 @@ class ReaderViewModel(
     fun onJumpToPage(page: Int) {
         val target = page.coerceIn(0, (pageSource.pageCount - 1).coerceAtLeast(0))
         _uiState.update { it.copy(scrubberPreviewPage = null, scrubberPreviewBitmap = null) }
+        if (_uiState.value.viewMode == ViewStyleMode.WEBTOON) {
+            if (target != _uiState.value.pageIndex) {
+                _uiState.update { it.copy(pageIndex = target) }
+                onWebtoonVisiblePageChanged(target)
+                prefetchWebtoonWindow(target)
+            }
+            return
+        }
         if (target != _uiState.value.pageIndex) {
             loadPage(initialPageIndex = target, startAtLastStep = false)
         }
     }
 
     fun onCycleViewMode() {
-        val next = when (_uiState.value.viewMode) {
-            ViewStyleMode.GUIDED -> ViewStyleMode.PANELS_ONLY
-            ViewStyleMode.PANELS_ONLY -> ViewStyleMode.FULL_PAGE
-            ViewStyleMode.FULL_PAGE -> ViewStyleMode.GUIDED
-        }
-        onSetViewMode(next)
+        onSetViewMode(_uiState.value.viewMode.next())
     }
 
     fun onSetViewMode(newMode: ViewStyleMode) {
+        val prevMode = _uiState.value.viewMode
+        if (prevMode == newMode) return
         prefs?.viewMode = newMode
         val state = _uiState.value
+
+        if (newMode == ViewStyleMode.WEBTOON) {
+            loadJob?.cancel()
+            regionJob?.cancel()
+            stepIterator.replaceSteps(listOf(CameraStep.FullPage), preserveIndex = false)
+            _uiState.update {
+                it.copy(
+                    viewMode = newMode,
+                    isLoadingPage = false,
+                    isPeekingFullPage = false,
+                    highResPatch = null,
+                    steps = stepIterator.allSteps,
+                    currentStepIndex = stepIterator.currentIndex
+                )
+            }
+            prefetchWebtoonWindow(state.pageIndex)
+            return
+        }
+
+        // Volviendo desde Webtoon a un modo paginado: cargamos la página actual con análisis IA
+        if (prevMode == ViewStyleMode.WEBTOON || state.pageBitmap == null) {
+            _uiState.update { it.copy(viewMode = newMode) }
+            loadPage(initialPageIndex = state.pageIndex, startAtLastStep = false)
+            return
+        }
+
         val cached = pageDetectionsCache.get(state.pageIndex)
         if (cached != null) {
             viewModelScope.launch(Dispatchers.Default) {
-                val aspect = state.pageBitmap?.let { it.width.toFloat() / it.height.coerceAtLeast(1).toFloat() } ?: 0.67f
+                val aspect = state.pageBitmap.let { it.width.toFloat() / it.height.coerceAtLeast(1).toFloat() }
                 val rebuiltSteps = if (pageSource is DemoSampleComicSource && state.pageIndex == 0) {
                     listOf(CameraStep.FullPage)
                 } else {
@@ -390,6 +441,8 @@ class ReaderViewModel(
 
     override fun onCleared() {
         regionRenderer.clear()
+        pageBitmapCache.clear()
+        webtoonBitmapCache.evictAll()
         pageSource.close()
         (effectiveVisionAnalyzer as? java.io.Closeable)?.close()
         super.onCleared()
@@ -436,6 +489,7 @@ class ReaderViewModel(
                 val currentDirection = _uiState.value.direction
                 val currentViewMode = _uiState.value.viewMode
                 val aspect = bitmap.width.toFloat() / bitmap.height.coerceAtLeast(1).toFloat()
+                pageAspectRatios[targetPage] = aspect
                 val steps = withContext(Dispatchers.Default) {
                     if (pageSource is DemoSampleComicSource && targetPage == 0) {
                         listOf(CameraStep.FullPage)
@@ -471,6 +525,7 @@ class ReaderViewModel(
                 throw e
             } catch (e: OutOfMemoryError) {
                 pageBitmapCache.clear()
+                webtoonBitmapCache.evictAll()
                 regionRenderer.clear()
                 _uiState.update {
                     it.copy(isLoadingPage = false, errorMessage = "Sin memoria al cargar la página ${targetPage + 1}")
@@ -486,11 +541,77 @@ class ReaderViewModel(
         }
     }
 
+    // ---------------------------------------------------------------- Soporte Webtoon Scroll
+
+    fun cachedPageAspectRatio(pageIndex: Int): Float =
+        pageAspectRatios[pageIndex] ?: 0.68f
+
+    suspend fun loadWebtoonPageBitmap(pageIndex: Int): ImageBitmap? {
+        if (pageIndex !in 0 until pageSource.pageCount) return null
+        webtoonBitmapCache.get(pageIndex)?.let { return it }
+        pageBitmapCache[pageIndex]?.let { existing ->
+            webtoonBitmapCache.put(pageIndex, existing)
+            pageAspectRatios[pageIndex] = existing.width.toFloat() / existing.height.coerceAtLeast(1).toFloat()
+            return existing
+        }
+
+        return try {
+            val loaded = withContext(Dispatchers.IO) {
+                pageSource.loadPageBitmap(pageIndex)
+            }
+            pageAspectRatios[pageIndex] = loaded.width.toFloat() / loaded.height.coerceAtLeast(1).toFloat()
+            webtoonBitmapCache.put(pageIndex, loaded)
+            loaded
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: OutOfMemoryError) {
+            webtoonBitmapCache.evictAll()
+            pageBitmapCache.clear()
+            regionRenderer.clear()
+            null
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    fun prefetchWebtoonWindow(centerPage: Int) {
+        webtoonPrefetchJob?.cancel()
+        webtoonPrefetchJob = viewModelScope.launch {
+            val targets = listOf(centerPage + 1, centerPage + 2, centerPage - 1)
+                .filter { it in 0 until pageSource.pageCount }
+            for (idx in targets) {
+                loadWebtoonPageBitmap(idx)
+            }
+        }
+    }
+
+    fun onWebtoonVisiblePageChanged(visiblePage: Int) {
+        val clamped = visiblePage.coerceIn(0, (pageSource.pageCount - 1).coerceAtLeast(0))
+        if (_uiState.value.pageIndex != clamped) {
+            _uiState.update { it.copy(pageIndex = clamped) }
+        }
+        prefs?.saveLastPage(pageSource.id, pageSource.pageCount, clamped)
+        if (activeUriString.isNotBlank() && libraryRepo != null) {
+            webtoonSaveJob?.cancel()
+            webtoonSaveJob = viewModelScope.launch {
+                delay(400L)
+                val updated = libraryRepo.updateProgress(pageSource.id, clamped, _uiState.value.direction)
+                _uiState.update { it.copy(libraryComics = updated) }
+            }
+        }
+    }
+
+    // ---------------------------------------------------------------- Navegación estándar
+
     fun onNextPage() {
         val state = _uiState.value
         if (state.isLoadingPage) return
         if (state.pageIndex + 1 < state.totalPages) {
-            loadPage(initialPageIndex = state.pageIndex + 1, startAtLastStep = false)
+            if (state.viewMode == ViewStyleMode.WEBTOON) {
+                onJumpToPage(state.pageIndex + 1)
+            } else {
+                loadPage(initialPageIndex = state.pageIndex + 1, startAtLastStep = false)
+            }
         }
     }
 
@@ -498,7 +619,11 @@ class ReaderViewModel(
         val state = _uiState.value
         if (state.isLoadingPage) return
         if (state.pageIndex - 1 >= 0) {
-            loadPage(initialPageIndex = state.pageIndex - 1, startAtLastStep = false)
+            if (state.viewMode == ViewStyleMode.WEBTOON) {
+                onJumpToPage(state.pageIndex - 1)
+            } else {
+                loadPage(initialPageIndex = state.pageIndex - 1, startAtLastStep = false)
+            }
         }
     }
 
@@ -586,7 +711,7 @@ class ReaderViewModel(
         }
 
         val cached = pageDetectionsCache.get(state.pageIndex)
-        if (cached != null) {
+        if (cached != null && state.viewMode != ViewStyleMode.WEBTOON) {
             viewModelScope.launch(Dispatchers.Default) {
                 val aspect = state.pageBitmap?.let { it.width.toFloat() / it.height.coerceAtLeast(1).toFloat() } ?: 0.67f
                 val reorderedSteps = if (pageSource is DemoSampleComicSource && state.pageIndex == 0) {
@@ -614,6 +739,13 @@ class ReaderViewModel(
         _uiState.update { it.copy(mode = modeState.uiMode) }
     }
 
+    fun onStopAutoPlay() {
+        if (modeState is ReaderModeState.AutoPlayState) {
+            modeState = ReaderModeState.GuidedState
+            _uiState.update { it.copy(mode = modeState.uiMode) }
+        }
+    }
+
     fun onCycleAutoPlaySpeed() {
         modeState = modeState.onCycleAutoPlaySpeed()
         _uiState.update { it.copy(mode = modeState.uiMode) }
@@ -639,12 +771,13 @@ class ReaderViewModel(
 
     private suspend fun getOrLoadBitmap(pageIndex: Int): ImageBitmap {
         pageBitmapCache[pageIndex]?.let { return it }
-        val loaded = withContext(Dispatchers.IO) {
+        val loaded = webtoonBitmapCache.get(pageIndex) ?: withContext(Dispatchers.IO) {
             pageSource.loadPageBitmap(pageIndex)
         }
         pageBitmapCache.keys.filter { kotlin.math.abs(it - pageIndex) > 1 }
             .forEach { pageBitmapCache.remove(it) }
         pageBitmapCache[pageIndex] = loaded
+        pageAspectRatios[pageIndex] = loaded.width.toFloat() / loaded.height.coerceAtLeast(1).toFloat()
         return loaded
     }
 

@@ -117,7 +117,8 @@ class TfliteComicObjectDetector(
     private val output = Array(1) { Array(outDim1) { FloatArray(outDim2) } }
     private val letterboxBitmap: Bitmap = Bitmap.createBitmap(inputW, inputH, Bitmap.Config.ARGB_8888)
     private val letterboxCanvas = Canvas(letterboxBitmap)
-    private val letterboxPaint = Paint(Paint.FILTER_BITMAP_FLAG)
+    private val letterboxDstRect = RectF()
+    private val letterboxPaint = Paint(Paint.FILTER_BITMAP_FLAG or Paint.DITHER_FLAG)
 
     // Cierre seguro: close() marca el detector como cerrado y libera el modelo en cuanto
     // termine la inferencia en curso (si la hay). Nunca se libera con una inferencia activa.
@@ -231,20 +232,10 @@ class TfliteComicObjectDetector(
         val padX = (inputW - newW) / 2f
         val padY = (inputH - newH) / 2f
 
-        // createScaledBitmap con filtro primero: reduce de golpe una página de miles de px
-        // sin tanto aliasing como un único drawBitmap bilineal.
-        val scaled = Bitmap.createScaledBitmap(src, newW, newH, true)
-        try {
-            letterboxCanvas.drawColor(Color.rgb(114, 114, 114))
-            letterboxCanvas.drawBitmap(
-                scaled, null,
-                RectF(padX, padY, padX + newW, padY + newH),
-                letterboxPaint
-            )
-            letterboxBitmap.getPixels(pixels, 0, inputW, 0, 0, inputW, inputH)
-        } finally {
-            if (scaled !== src) scaled.recycle()
-        }
+        letterboxDstRect.set(padX, padY, padX + newW, padY + newH)
+        letterboxCanvas.drawColor(Color.rgb(114, 114, 114))
+        letterboxCanvas.drawBitmap(src, null, letterboxDstRect, letterboxPaint)
+        letterboxBitmap.getPixels(pixels, 0, inputW, 0, 0, inputW, inputH)
 
         // Se arma un array plano y se vuelca al buffer de una vez (en vez de ~1,2 M de put sueltos).
         val n = inputW * inputH

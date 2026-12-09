@@ -11,7 +11,6 @@ import androidx.compose.animation.slideOutVertically
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
-import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -19,7 +18,6 @@ import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -28,8 +26,9 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.systemBarsPadding
 import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.rounded.AutoAwesome
@@ -40,6 +39,7 @@ import androidx.compose.material.icons.rounded.FullscreenExit
 import androidx.compose.material.icons.rounded.Pause
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.SwapHoriz
+import androidx.compose.material.icons.rounded.SwapVert
 import androidx.compose.material.icons.rounded.TouchApp
 import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material3.Button
@@ -70,6 +70,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalView
@@ -104,7 +105,9 @@ fun ComicReaderScreen(
     onSetHudVisible: (Boolean) -> Unit,
     onToggleDirection: () -> Unit,
     onCycleViewMode: () -> Unit,
+    onSetViewMode: (ViewStyleMode) -> Unit,
     onToggleAutoPlay: () -> Unit,
+    onStopAutoPlay: () -> Unit,
     onCycleAutoPlaySpeed: () -> Unit,
     onToggleDebugOverlay: () -> Unit,
     onJumpToPage: (Int) -> Unit,
@@ -116,12 +119,17 @@ fun ComicReaderScreen(
     onResumeFromPinch: (Boolean) -> Unit,
     onAutoPlayTick: (Long, Float) -> Unit,
     onRequestHighResRegion: (Rect?, Int, Int, Long) -> Unit,
+    onWebtoonVisiblePageChanged: (Int) -> Unit,
+    onLoadWebtoonPage: suspend (Int) -> ImageBitmap?,
+    onPrefetchWebtoonWindow: (Int) -> Unit,
+    getCachedPageAspectRatio: (Int) -> Float,
     modifier: Modifier = Modifier
 ) {
     BackHandler(onBack = onBackToLibrary)
 
     val view = LocalView.current
     val activity = view.context as? Activity
+    val isWebtoon = state.viewMode == ViewStyleMode.WEBTOON
 
     // Modo inmersivo real: oculta barras del sistema cuando el HUD no está visible
     LaunchedEffect(state.showHud) {
@@ -182,24 +190,38 @@ fun ComicReaderScreen(
             .fillMaxSize()
             .background(LaTienditaColors.CanvasBackground)
     ) {
-        val bitmap = state.pageBitmap
-        if (bitmap != null) {
-            ComicReaderCanvas(
-                pageBitmap = bitmap,
+        if (isWebtoon) {
+            WebtoonReaderView(
                 state = state,
-                onAdvanceStep = onAdvanceStep,
-                onPreviousStep = onPreviousStep,
-                onNextPage = onNextPage,
-                onPreviousPage = onPreviousPage,
-                onPeekFullPageChange = onPeekFullPageChange,
                 onToggleHud = onToggleHud,
                 onDismissHint = onDismissGestureHint,
-                onPinchPause = onPinchPause,
-                onResumeFromPinch = onResumeFromPinch,
-                onAutoPlayTick = onAutoPlayTick,
-                onRequestHighResRegion = onRequestHighResRegion,
+                onStopAutoPlay = onStopAutoPlay,
+                onVisiblePageChanged = onWebtoonVisiblePageChanged,
+                onLoadPageBitmap = onLoadWebtoonPage,
+                onPrefetchWindow = onPrefetchWebtoonWindow,
+                getCachedPageAspectRatio = getCachedPageAspectRatio,
                 modifier = Modifier.fillMaxSize()
             )
+        } else {
+            val bitmap = state.pageBitmap
+            if (bitmap != null) {
+                ComicReaderCanvas(
+                    pageBitmap = bitmap,
+                    state = state,
+                    onAdvanceStep = onAdvanceStep,
+                    onPreviousStep = onPreviousStep,
+                    onNextPage = onNextPage,
+                    onPreviousPage = onPreviousPage,
+                    onPeekFullPageChange = onPeekFullPageChange,
+                    onToggleHud = onToggleHud,
+                    onDismissHint = onDismissGestureHint,
+                    onPinchPause = onPinchPause,
+                    onResumeFromPinch = onResumeFromPinch,
+                    onAutoPlayTick = onAutoPlayTick,
+                    onRequestHighResRegion = onRequestHighResRegion,
+                    modifier = Modifier.fillMaxSize()
+                )
+            }
         }
 
         // Indicador sutil de progreso superior
@@ -215,14 +237,14 @@ fun ComicReaderScreen(
             )
         }
 
-        if (state.isLoadingPage && bitmap == null) {
+        if (!isWebtoon && state.isLoadingPage && state.pageBitmap == null) {
             CircularProgressIndicator(
                 modifier = Modifier.align(Alignment.Center),
                 color = LaTienditaColors.AccentGold
             )
         }
 
-        if (state.isPeekingFullPage) {
+        if (!isWebtoon && state.isPeekingFullPage) {
             Surface(
                 modifier = Modifier
                     .align(Alignment.TopCenter)
@@ -241,8 +263,8 @@ fun ComicReaderScreen(
             }
         }
 
-        // Pill de Zoom Libre HD
-        if (state.mode is ReaderMode.FreePinchPaused) {
+        // Pill de Zoom Libre HD (modos paginados)
+        if (!isWebtoon && state.mode is ReaderMode.FreePinchPaused) {
             Surface(
                 modifier = Modifier
                     .align(Alignment.TopCenter)
@@ -277,6 +299,7 @@ fun ComicReaderScreen(
         ) {
             GestureOnboardingBanner(
                 direction = state.direction,
+                isWebtoon = isWebtoon,
                 onDismiss = onDismissGestureHint
             )
         }
@@ -309,7 +332,7 @@ fun ComicReaderScreen(
         }
 
         val autoPlayState = state.mode as? ReaderMode.AutoPlay
-        if (autoPlayState != null) {
+        if (!isWebtoon && autoPlayState != null) {
             LinearProgressIndicator(
                 progress = { autoPlayState.progress },
                 modifier = Modifier
@@ -334,7 +357,7 @@ fun ComicReaderScreen(
                 totalPages = state.totalPages,
                 stepIndex = state.currentStepIndex,
                 totalSteps = state.steps.size,
-                viewModeLabel = state.viewMode.label,
+                viewMode = state.viewMode,
                 isPeekingFullPage = state.isPeekingFullPage,
                 onBackClick = onBackToLibrary,
                 onTogglePeekClick = onTogglePeekFullPage,
@@ -415,13 +438,18 @@ fun ComicReaderScreen(
                         verticalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
                         val shownPage = dragValue?.roundToInt() ?: (state.pageIndex + 1)
+                        val progressSubtitle = if (isWebtoon) {
+                            "Página $shownPage / ${state.totalPages} · Scroll continuo"
+                        } else {
+                            "Página $shownPage / ${state.totalPages} · Viñeta ${state.currentStepIndex + 1} / ${state.steps.size}"
+                        }
                         Row(
                             modifier = Modifier.fillMaxWidth(),
                             horizontalArrangement = Arrangement.SpaceBetween,
                             verticalAlignment = Alignment.CenterVertically
                         ) {
                             Text(
-                                text = "Página $shownPage / ${state.totalPages} · Viñeta ${state.currentStepIndex + 1} / ${state.steps.size}",
+                                text = progressSubtitle,
                                 style = MaterialTheme.typography.labelMedium,
                                 color = LaTienditaColors.TextPrimary
                             )
@@ -458,16 +486,25 @@ fun ComicReaderScreen(
                             horizontalArrangement = Arrangement.SpaceBetween,
                             verticalAlignment = Alignment.CenterVertically
                         ) {
-                            HudActionChip(
-                                icon = Icons.Rounded.SwapHoriz,
-                                label = if (state.direction == ReadingDirection.RTL) "Manga RTL" else "Cómic LTR",
-                                active = state.direction == ReadingDirection.RTL,
-                                onClick = onToggleDirection
-                            )
+                            if (isWebtoon) {
+                                HudActionChip(
+                                    icon = Icons.Rounded.SwapVert,
+                                    label = "Vertical ↓",
+                                    active = true,
+                                    onClick = onCycleViewMode
+                                )
+                            } else {
+                                HudActionChip(
+                                    icon = Icons.Rounded.SwapHoriz,
+                                    label = if (state.direction == ReadingDirection.RTL) "Manga RTL" else "Cómic LTR",
+                                    active = state.direction == ReadingDirection.RTL,
+                                    onClick = onToggleDirection
+                                )
+                            }
                             HudActionChip(
                                 icon = Icons.Rounded.AutoAwesome,
                                 label = state.viewMode.label,
-                                active = state.viewMode == ViewStyleMode.GUIDED,
+                                active = state.viewMode == ViewStyleMode.GUIDED || state.viewMode == ViewStyleMode.WEBTOON,
                                 onClick = onCycleViewMode
                             )
                             HudActionChip(
@@ -506,8 +543,10 @@ fun ComicReaderScreen(
 
     if (showSettingsSheet) {
         ReaderSettingsSheet(
+            viewMode = state.viewMode,
             settings = state.settings,
             showDebugOverlay = state.showDebugOverlay,
+            onSelectViewMode = onSetViewMode,
             onUpdateSettings = onUpdateSettings,
             onToggleDebugOverlay = onToggleDebugOverlay,
             onDismiss = { showSettingsSheet = false }
@@ -522,12 +561,19 @@ private fun ReaderTopBar(
     totalPages: Int,
     stepIndex: Int,
     totalSteps: Int,
-    viewModeLabel: String,
+    viewMode: ViewStyleMode,
     isPeekingFullPage: Boolean,
     onBackClick: () -> Unit,
     onTogglePeekClick: () -> Unit,
     onOpenSettingsClick: () -> Unit
 ) {
+    val isWebtoon = viewMode == ViewStyleMode.WEBTOON
+    val subtitle = if (isWebtoon) {
+        "Pág. ${pageIndex + 1}/$totalPages · Modo Webtoon"
+    } else {
+        "Pág. ${pageIndex + 1}/$totalPages · Paso ${stepIndex + 1}/$totalSteps · ${viewMode.label}"
+    }
+
     Surface(
         shape = RoundedCornerShape(18.dp),
         color = LaTienditaColors.HudGlass,
@@ -560,19 +606,21 @@ private fun ReaderTopBar(
                     overflow = TextOverflow.Ellipsis
                 )
                 Text(
-                    text = "Pág. ${pageIndex + 1}/$totalPages · Paso ${stepIndex + 1}/$totalSteps · $viewModeLabel",
+                    text = subtitle,
                     style = MaterialTheme.typography.labelSmall,
                     color = LaTienditaColors.TextSecondary,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis
                 )
             }
-            IconButton(onClick = onTogglePeekClick) {
-                Icon(
-                    imageVector = if (isPeekingFullPage) Icons.Rounded.FullscreenExit else Icons.Rounded.Fullscreen,
-                    contentDescription = "Vistazo de página completa",
-                    tint = if (isPeekingFullPage) LaTienditaColors.AccentGold else LaTienditaColors.TextPrimary
-                )
+            if (!isWebtoon) {
+                IconButton(onClick = onTogglePeekClick) {
+                    Icon(
+                        imageVector = if (isPeekingFullPage) Icons.Rounded.FullscreenExit else Icons.Rounded.Fullscreen,
+                        contentDescription = "Vistazo de página completa",
+                        tint = if (isPeekingFullPage) LaTienditaColors.AccentGold else LaTienditaColors.TextPrimary
+                    )
+                }
             }
             IconButton(onClick = onOpenSettingsClick) {
                 Icon(
@@ -626,10 +674,16 @@ private fun HudActionChip(
 @Composable
 private fun GestureOnboardingBanner(
     direction: ReadingDirection,
+    isWebtoon: Boolean,
     onDismiss: () -> Unit
 ) {
-    val leftLabel = if (direction == ReadingDirection.RTL) "← Avanzar" else "← Volver"
-    val rightLabel = if (direction == ReadingDirection.RTL) "Volver →" else "Avanzar →"
+    val primaryLine = if (isWebtoon) {
+        "Deslizá arriba/abajo para leer  ·  Tap: Menú"
+    } else {
+        val leftLabel = if (direction == ReadingDirection.RTL) "← Avanzar" else "← Volver"
+        val rightLabel = if (direction == ReadingDirection.RTL) "Volver →" else "Avanzar →"
+        "$leftLabel  ·  Centro: Menú  ·  $rightLabel"
+    }
     Surface(
         onClick = onDismiss,
         shape = RoundedCornerShape(16.dp),
@@ -649,7 +703,7 @@ private fun GestureOnboardingBanner(
             )
             Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
                 Text(
-                    text = "$leftLabel  ·  Centro: Menú  ·  $rightLabel",
+                    text = primaryLine,
                     style = MaterialTheme.typography.labelMedium,
                     color = LaTienditaColors.TextPrimary
                 )
@@ -666,8 +720,10 @@ private fun GestureOnboardingBanner(
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
 private fun ReaderSettingsSheet(
+    viewMode: ViewStyleMode,
     settings: ReaderSettings,
     showDebugOverlay: Boolean,
+    onSelectViewMode: (ViewStyleMode) -> Unit,
     onUpdateSettings: ((ReaderSettings) -> ReaderSettings) -> Unit,
     onToggleDebugOverlay: () -> Unit,
     onDismiss: () -> Unit
@@ -682,6 +738,7 @@ private fun ReaderSettingsSheet(
         Column(
             modifier = Modifier
                 .fillMaxWidth()
+                .verticalScroll(rememberScrollState())
                 .padding(horizontal = 20.dp, vertical = 8.dp)
                 .padding(bottom = 24.dp),
             verticalArrangement = Arrangement.spacedBy(14.dp)
@@ -692,32 +749,60 @@ private fun ReaderSettingsSheet(
                 color = LaTienditaColors.TextPrimary
             )
 
-            // Oscurecimiento del fondo
-            SettingSliderItem(
-                label = "Oscurecimiento del fondo",
-                valueText = "${(settings.dimIntensity * 100).roundToInt()}%",
-                value = settings.dimIntensity,
-                range = 0.15f..0.75f,
-                onValueChange = { v -> onUpdateSettings { it.copy(dimIntensity = v) } }
-            )
+            // Selector directo de modo de lectura (incluye modo opcional Webtoon)
+            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                Text(
+                    text = "Modo de lectura",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = LaTienditaColors.TextPrimary
+                )
+                FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    ViewStyleMode.entries.forEach { mode ->
+                        FilterChip(
+                            selected = viewMode == mode,
+                            onClick = { onSelectViewMode(mode) },
+                            label = { Text(mode.label) }
+                        )
+                    }
+                }
+            }
 
-            // Desenfoque del fondo
-            SettingSliderItem(
-                label = "Desenfoque de fondo",
-                valueText = "${settings.blurRadiusDp.roundToInt()} dp",
-                value = settings.blurRadiusDp,
-                range = 0f..16f,
-                onValueChange = { v -> onUpdateSettings { it.copy(blurRadiusDp = v) } }
-            )
+            if (viewMode == ViewStyleMode.WEBTOON) {
+                SettingSliderItem(
+                    label = "Separación entre páginas (Webtoon)",
+                    valueText = if (settings.webtoonPageGapDp < 0.5f) "Continuo (0 dp)" else "${settings.webtoonPageGapDp.roundToInt()} dp",
+                    value = settings.webtoonPageGapDp,
+                    range = 0f..24f,
+                    onValueChange = { v -> onUpdateSettings { it.copy(webtoonPageGapDp = v) } }
+                )
+            } else {
+                // Oscurecimiento del fondo
+                SettingSliderItem(
+                    label = "Oscurecimiento del fondo",
+                    valueText = "${(settings.dimIntensity * 100).roundToInt()}%",
+                    value = settings.dimIntensity,
+                    range = 0.15f..0.75f,
+                    onValueChange = { v -> onUpdateSettings { it.copy(dimIntensity = v) } }
+                )
 
-            // Margen de zoom en globos
-            SettingSliderItem(
-                label = "Ampliación máxima en globos",
-                valueText = String.format("%.2fx", settings.bubbleMaxZoom),
-                value = settings.bubbleMaxZoom,
-                range = 1.4f..2.5f,
-                onValueChange = { v -> onUpdateSettings { it.copy(bubbleMaxZoom = v) } }
-            )
+                // Desenfoque del fondo
+                SettingSliderItem(
+                    label = "Desenfoque de fondo",
+                    valueText = "${settings.blurRadiusDp.roundToInt()} dp",
+                    value = settings.blurRadiusDp,
+                    range = 0f..16f,
+                    onValueChange = { v -> onUpdateSettings { it.copy(blurRadiusDp = v) } }
+                )
+
+                // Margen de zoom en globos
+                SettingSliderItem(
+                    label = "Ampliación máxima en globos",
+                    valueText = String.format("%.2fx", settings.bubbleMaxZoom),
+                    value = settings.bubbleMaxZoom,
+                    range = 1.4f..2.5f,
+                    onValueChange = { v -> onUpdateSettings { it.copy(bubbleMaxZoom = v) } }
+                )
+            }
 
             // Brillo independiente
             Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
@@ -765,7 +850,7 @@ private fun ReaderSettingsSheet(
             // Velocidad base del Auto-Play
             Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                 Text(
-                    text = "Velocidad base del Auto-Play",
+                    text = if (viewMode == ViewStyleMode.WEBTOON) "Velocidad de auto-scroll" else "Velocidad base del Auto-Play",
                     style = MaterialTheme.typography.bodyMedium,
                     color = LaTienditaColors.TextPrimary
                 )
@@ -800,29 +885,31 @@ private fun ReaderSettingsSheet(
                 )
             }
 
-            // Ver detección IA
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
-            ) {
+            // Ver detección IA (solo relevante en modos con detección)
+            if (viewMode != ViewStyleMode.WEBTOON) {
                 Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    modifier = Modifier.weight(1f)
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Icon(
-                        imageVector = Icons.Rounded.BugReport,
-                        contentDescription = null,
-                        tint = LaTienditaColors.AccentCyan,
-                        modifier = Modifier.size(18.dp)
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.BugReport,
+                            contentDescription = null,
+                            tint = LaTienditaColors.AccentCyan,
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Text("Ver contornos de detección", style = MaterialTheme.typography.bodyMedium)
+                    }
+                    Switch(
+                        checked = showDebugOverlay,
+                        onCheckedChange = { onToggleDebugOverlay() }
                     )
-                    Text("Ver contornos de detección", style = MaterialTheme.typography.bodyMedium)
                 }
-                Switch(
-                    checked = showDebugOverlay,
-                    onCheckedChange = { onToggleDebugOverlay() }
-                )
             }
 
             Button(

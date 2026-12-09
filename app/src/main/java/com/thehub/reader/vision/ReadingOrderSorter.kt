@@ -233,7 +233,7 @@ object ReadingOrderSorter {
         viewMode: ViewStyleMode = ViewStyleMode.GUIDED,
         isCoverPage: Boolean = false
     ): List<CameraStep> {
-        if (viewMode == ViewStyleMode.FULL_PAGE || layout.panels.isEmpty()) {
+        if (viewMode == ViewStyleMode.FULL_PAGE || viewMode == ViewStyleMode.WEBTOON || layout.panels.isEmpty()) {
             return listOf(CameraStep.FullPage)
         }
         val totalBubbles = layout.bubblesByPanel.values.sumOf { it.size }

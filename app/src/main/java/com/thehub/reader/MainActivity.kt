@@ -22,6 +22,7 @@ import androidx.lifecycle.viewmodel.initializer
 import androidx.lifecycle.viewmodel.viewModelFactory
 import com.thehub.reader.library.ComicLibraryRepository
 import com.thehub.reader.model.AppScreen
+import com.thehub.reader.model.ReadingDirection
 import com.thehub.reader.prefs.ReaderPreferences
 import com.thehub.reader.source.CbzComicPageSource
 import com.thehub.reader.source.DemoSampleComicSource
@@ -58,31 +59,35 @@ class MainActivity : ComponentActivity() {
                         val diskCache = VisionDiskCache(appContext)
                         val detectorBundle = buildDetectorBundle(appContext)
 
-                        lateinit var vmRef: ReaderViewModel
+                        var activeFingerprint = "demo_la_tiendita_v1"
+                        var activeDirection = ReadingDirection.LTR
+
                         val decoratedAnalyzer = CachedPageVisionAnalyzer(
                             delegate = LocalPageVisionAnalyzer(
                                 detector = detectorBundle.detector,
                                 ocrEngine = MlKitBubbleOcrEngine()
                             ),
                             diskCache = diskCache,
-                            fingerprintProvider = {
-                                prefs.lastOpenedComicId ?: "demo_sample_v1"
-                            },
-                            detectorSignature = detectorBundle.signature
+                            fingerprintProvider = { activeFingerprint },
+                            detectorSignature = detectorBundle.signature,
+                            directionProvider = { activeDirection }
                         )
 
-                        vmRef = ReaderViewModel(
+                        ReaderViewModel(
                             initialSource = DemoSampleComicSource(),
                             prefs = prefs,
                             libraryRepo = ComicLibraryRepository(appContext),
                             visionDiskCache = diskCache,
                             appContext = appContext,
                             visionAnalyzer = decoratedAnalyzer,
+                            onSourceChanged = { newFingerprint ->
+                                activeFingerprint = newFingerprint
+                            },
                             onDirectionChanged = { newDir ->
+                                activeDirection = newDir
                                 detectorBundle.ensemble?.activeDirection = newDir
                             }
                         )
-                        vmRef
                     }
                 }
             )
@@ -139,7 +144,9 @@ class MainActivity : ComponentActivity() {
                                 onSetHudVisible = viewModel::onSetHudVisible,
                                 onToggleDirection = viewModel::onToggleDirection,
                                 onCycleViewMode = viewModel::onCycleViewMode,
+                                onSetViewMode = viewModel::onSetViewMode,
                                 onToggleAutoPlay = viewModel::onToggleAutoPlay,
+                                onStopAutoPlay = viewModel::onStopAutoPlay,
                                 onCycleAutoPlaySpeed = viewModel::onCycleAutoPlaySpeed,
                                 onToggleDebugOverlay = viewModel::onToggleDebugOverlay,
                                 onJumpToPage = viewModel::onJumpToPage,
@@ -150,7 +157,11 @@ class MainActivity : ComponentActivity() {
                                 onPinchPause = viewModel::onPinchPause,
                                 onResumeFromPinch = viewModel::onResumeFromPinch,
                                 onAutoPlayTick = viewModel::onAutoPlayTick,
-                                onRequestHighResRegion = viewModel::onRequestHighResRegion
+                                onRequestHighResRegion = viewModel::onRequestHighResRegion,
+                                onWebtoonVisiblePageChanged = viewModel::onWebtoonVisiblePageChanged,
+                                onLoadWebtoonPage = viewModel::loadWebtoonPageBitmap,
+                                onPrefetchWebtoonWindow = viewModel::prefetchWebtoonWindow,
+                                getCachedPageAspectRatio = viewModel::cachedPageAspectRatio
                             )
                         }
                     }

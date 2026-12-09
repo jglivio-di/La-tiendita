@@ -85,6 +85,7 @@ class HighResRegionRenderer(context: Context? = null) {
     }
 
     private val decodeMutex = Mutex()
+    private val metaMutex = Mutex()
 
     fun clear() {
         rawBytesCache.evictAll()
@@ -193,14 +194,17 @@ class HighResRegionRenderer(context: Context? = null) {
         val key = "$sourceId#$pageIndex"
         rawBytesCache.get(key)?.let { return it }
 
-        val bytes = source.readRawPageBytes(pageIndex) ?: return null
-        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-        BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
-        if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
+        return metaMutex.withLock {
+            rawBytesCache.get(key)?.let { return@withLock it }
+            val bytes = source.readRawPageBytes(pageIndex) ?: return@withLock null
+            val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
+            if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return@withLock null
 
-        val meta = PageMeta(bounds.outWidth, bounds.outHeight, bytes)
-        rawBytesCache.put(key, meta)
-        return meta
+            val meta = PageMeta(bounds.outWidth, bounds.outHeight, bytes)
+            rawBytesCache.put(key, meta)
+            meta
+        }
     }
 
     @Suppress("DEPRECATION")
