@@ -28,6 +28,8 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.AutoStories
+import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.MenuBook
 import androidx.compose.material.icons.rounded.PlayArrow
@@ -41,6 +43,7 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -151,7 +154,17 @@ fun LibraryHubScreen(
                         .padding(horizontal = 24.dp)
                 )
             } else {
+                var searchQuery by remember { mutableStateOf("") }
                 val recentComic = state.libraryComics.first()
+                val filteredComics = remember(state.libraryComics, searchQuery) {
+                    val q = searchQuery.trim()
+                    if (q.isEmpty()) state.libraryComics
+                    else state.libraryComics.filter {
+                        it.title.contains(q, ignoreCase = true) ||
+                            it.formatLabel.contains(q, ignoreCase = true)
+                    }
+                }
+
                 LazyVerticalGrid(
                     columns = GridCells.Adaptive(minSize = 152.dp),
                     contentPadding = PaddingValues(start = 20.dp, end = 20.dp, bottom = 28.dp),
@@ -159,35 +172,78 @@ fun LibraryHubScreen(
                     verticalArrangement = Arrangement.spacedBy(16.dp),
                     modifier = Modifier.fillMaxSize()
                 ) {
-                    item(span = { GridItemSpan(maxLineSpan) }) {
-                        ContinueReadingCard(
-                            entry = recentComic,
-                            onContinueClick = { onOpenLibraryEntry(recentComic) }
-                        )
-                    }
-
-                    item(span = { GridItemSpan(maxLineSpan) }) {
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(top = 6.dp),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Text(
-                                text = "Tu colección (${state.libraryComics.size})",
-                                style = MaterialTheme.typography.titleMedium,
-                                color = LaTienditaColors.TextPrimary
-                            )
-                            Text(
-                                text = "CBZ · CBR · CB7 · PDF",
-                                style = MaterialTheme.typography.labelSmall,
-                                color = LaTienditaColors.TextSecondary
+                    if (searchQuery.isBlank()) {
+                        item(span = { GridItemSpan(maxLineSpan) }) {
+                            ContinueReadingCard(
+                                entry = recentComic,
+                                onContinueClick = { onOpenLibraryEntry(recentComic) }
                             )
                         }
                     }
 
-                    items(state.libraryComics, key = { it.id }) { comic ->
+                    item(span = { GridItemSpan(maxLineSpan) }) {
+                        Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(top = 6.dp),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text(
+                                    text = if (searchQuery.isBlank()) {
+                                        "Tu colección (${state.libraryComics.size})"
+                                    } else {
+                                        "Resultados (${filteredComics.size})"
+                                    },
+                                    style = MaterialTheme.typography.titleMedium,
+                                    color = LaTienditaColors.TextPrimary
+                                )
+                                Text(
+                                    text = "CBZ · CBR · CB7 · PDF",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = LaTienditaColors.TextSecondary
+                                )
+                            }
+
+                            if (state.libraryComics.size >= 4 || searchQuery.isNotEmpty()) {
+                                OutlinedTextField(
+                                    value = searchQuery,
+                                    onValueChange = { searchQuery = it },
+                                    singleLine = true,
+                                    shape = RoundedCornerShape(14.dp),
+                                    placeholder = {
+                                        Text(
+                                            text = "Buscar título o formato...",
+                                            style = MaterialTheme.typography.bodyMedium,
+                                            color = LaTienditaColors.TextSecondary
+                                        )
+                                    },
+                                    leadingIcon = {
+                                        Icon(
+                                            imageVector = Icons.Rounded.Search,
+                                            contentDescription = null,
+                                            tint = LaTienditaColors.TextSecondary
+                                        )
+                                    },
+                                    trailingIcon = if (searchQuery.isNotEmpty()) {
+                                        {
+                                            IconButton(onClick = { searchQuery = "" }) {
+                                                Icon(
+                                                    imageVector = Icons.Rounded.Close,
+                                                    contentDescription = "Limpiar búsqueda",
+                                                    tint = LaTienditaColors.TextSecondary
+                                                )
+                                            }
+                                        }
+                                    } else null,
+                                    modifier = Modifier.fillMaxWidth()
+                                )
+                            }
+                        }
+                    }
+
+                    items(filteredComics, key = { it.id }) { comic ->
                         LibraryComicCard(
                             entry = comic,
                             onClick = { onOpenLibraryEntry(comic) },

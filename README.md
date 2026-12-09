@@ -63,3 +63,11 @@ Contrato: entrada `[1,H,W,3]`; una salida `[1,4+C,N]` o `[1,N,4+C]`; clases en e
 ## Ensemble Multi-Modelo + Modo Opcional Webtoon (v6.1)
 - **Ensemble Paralelo con Weighted Boxes Fusion (`EnsembleComicObjectDetector`):** Combina `panel_detector.tflite`, `manga-panel-detector-yolo26n.tflite`, `bubble_detector.tflite` y `yolo_seeneva.tflite` (`YoloV4BubbleDetector`) con ponderación adaptativa según sentido de lectura (`LTR` vs `RTL`) y supresión de duplicados sin generar pasos de cámara repetidos.
 - **Modo Opcional de Lectura en Scroll Continuo (`WebtoonReaderView`):** Disponible desde el selector de vista del HUD o desde *Ajustes de lectura -> Modo de lectura -> Webtoon*. Ofrece tira vertical continua a ancho completo (`0 dp` por defecto o separación ajustable `0–24 dp`), sincronización en tiempo real con el scrubber y el progreso guardado, pinch-to-zoom (`1x–3x`), doble tap para ampliar y auto-scroll continuo.
+
+
+## Correcciones de compilación y mejoras Webtoon / Estantería (v6.2)
+- **Compilación limpia en GitHub Actions / Kotlin 2.0 (`assembleDebug`):**
+  - Corregida secuencia de escape en `AutoPlayDurationCalculator.kt` (`Regex("\\s+")` precompilado) que provocaba `Unsupported escape sequence`.
+  - Tipado explícito de `scaleSpec: AnimationSpec<Float>` y `panSpec: AnimationSpec<Offset>` en `WebtoonReaderView.kt` para resolver la inferencia genérica de `snap()` y `spring(...)`.
+- **Modo Webtoon refinado:** Restablecimiento automático del zoom libre al saltar de página desde el scrubber o cambiar de cómic, paneo horizontal sin fricción con el scroll vertical del `LazyColumn`, e indicador flotante interactivo de velocidad cuando el auto-scroll está activo con el HUD oculto.
+- **Estantería con búsqueda rápida:** Filtro instantáneo por título o formato cuando la colección supera los 4 títulos.

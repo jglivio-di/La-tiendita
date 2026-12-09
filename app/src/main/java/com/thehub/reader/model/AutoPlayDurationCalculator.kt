@@ -14,11 +14,12 @@ object OcrWordCountDurationStrategy : AutoPlayDurationStrategy {
     private const val MS_PER_WORD = 260L
     private const val MIN_BUBBLE_MS = 1_500L
     private const val MAX_BUBBLE_MS = 8_500L
+    private val WHITESPACE_REGEX = Regex("\\s+")
 
     override fun estimateBaseDurationMs(step: CameraStep): Long {
         val bubble = step as? CameraStep.BubbleZoom ?: return MIN_BUBBLE_MS
         val cleanText = bubble.ocrText?.trim().orEmpty()
-        val words = if (cleanText.isEmpty()) 1 else cleanText.split(Regex("\s+")).size.coerceAtLeast(1)
+        val words = if (cleanText.isEmpty()) 1 else cleanText.split(WHITESPACE_REGEX).size.coerceAtLeast(1)
         return (BASE_BUBBLE_MS + words * MS_PER_WORD).coerceIn(MIN_BUBBLE_MS, MAX_BUBBLE_MS)
     }
 }

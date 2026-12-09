@@ -1,5 +1,6 @@
 package com.thehub.reader.ui
 
+import androidx.compose.animation.core.AnimationSpec
 import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.animateOffsetAsState
@@ -68,13 +69,14 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import java.util.Locale
 import kotlin.math.abs
 
 /**
  * Modo de lectura opcional en scroll vertical continuo estilo Webtoon:
  *  - Tira vertical continua a ancho completo (`ContentScale.FillWidth`) con separación configurable.
  *  - Sincronización bidireccional con el scrubber y progreso guardado (`onVisiblePageChanged`).
- *  - Pinch-to-zoom (`1.0x`–`3.0x`), paneo libre cuando está ampliado, doble tap para zoom 2x y tap simple para mostrar/ocultar HUD.
+ *  - Pinch-to-zoom (`1.0x`–`3.0x`), paneo horizontal cuando está ampliado, doble tap para zoom 2x y tap simple para mostrar/ocultar HUD.
  *  - Auto-scroll fluido continuo cuando se activa el botón Auto-Play.
  */
 @Composable
@@ -98,16 +100,16 @@ fun WebtoonReaderView(
     )
 
     var containerSize by remember { mutableStateOf(Size.Zero) }
-    var targetScale by remember { mutableFloatStateOf(1f) }
-    var targetPan by remember { mutableStateOf(Offset.Zero) }
+    var targetScale by remember(state.comicTitle) { mutableFloatStateOf(1f) }
+    var targetPan by remember(state.comicTitle) { mutableStateOf(Offset.Zero) }
     var isPinching by remember { mutableStateOf(false) }
 
-    val scaleSpec = if (state.reduceMotion || isPinching) {
+    val scaleSpec: AnimationSpec<Float> = if (state.reduceMotion || isPinching) {
         snap()
     } else {
         spring(dampingRatio = 0.86f, stiffness = Spring.StiffnessMediumLow)
     }
-    val panSpec = if (state.reduceMotion || isPinching) {
+    val panSpec: AnimationSpec<Offset> = if (state.reduceMotion || isPinching) {
         snap()
     } else {
         spring(dampingRatio = 0.86f, stiffness = Spring.StiffnessMediumLow)
@@ -157,6 +159,10 @@ fun WebtoonReaderView(
         val target = state.pageIndex.coerceIn(0, (state.totalPages - 1).coerceAtLeast(0))
         if (target != lastScrolledPage && !listState.isScrollInProgress) {
             lastScrolledPage = target
+            if (targetScale > 1.05f) {
+                targetScale = 1f
+                targetPan = Offset.Zero
+            }
             val distance = abs(listState.firstVisibleItemIndex - target)
             if (state.reduceMotion || distance > 3) {
                 listState.scrollToItem(target)
@@ -284,7 +290,7 @@ fun WebtoonReaderView(
                 border = BorderStroke(1.dp, LaTienditaColors.BorderSubtle)
             ) {
                 Text(
-                    text = "Zoom ${String.format("%.1fx", targetScale)} • Doble tap para restablecer",
+                    text = "Zoom ${String.format(Locale.US, "%.1fx", targetScale)} • Doble tap o tocá para restablecer",
                     color = LaTienditaColors.TextPrimary,
                     style = MaterialTheme.typography.labelMedium,
                     modifier = Modifier.padding(horizontal = 14.dp, vertical = 7.dp)
@@ -415,13 +421,13 @@ private fun Modifier.webtoonZoomAndTapGestures(
                             pendingTapJob?.cancel()
                             onUserManualScroll()
                         }
-                        // Si está ampliado (> 1x), permitimos paneo horizontal sin bloquear el scroll vertical del LazyColumn
+                        // Si está ampliado (> 1x), permitimos paneo horizontal fluido sin bloquear el scroll vertical del LazyColumn
                         if (dragged && getScale() > 1.02f) {
                             val delta = change.positionChange()
                             val container = getContainer()
                             curScale = getScale()
                             curPan = clampWebtoonPan(
-                                Offset(getPan().x + delta.x, getPan().y + delta.y * 0.35f),
+                                Offset(getPan().x + delta.x, getPan().y),
                                 curScale,
                                 container
                             )

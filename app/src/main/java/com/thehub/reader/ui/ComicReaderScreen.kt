@@ -89,6 +89,7 @@ import com.thehub.reader.model.ReadingDirection
 import com.thehub.reader.model.ViewStyleMode
 import com.thehub.reader.ui.theme.LaTienditaColors
 import kotlinx.coroutines.delay
+import java.util.Locale
 import kotlin.math.roundToInt
 
 @Composable
@@ -332,16 +333,36 @@ fun ComicReaderScreen(
         }
 
         val autoPlayState = state.mode as? ReaderMode.AutoPlay
-        if (!isWebtoon && autoPlayState != null) {
-            LinearProgressIndicator(
-                progress = { autoPlayState.progress },
-                modifier = Modifier
-                    .align(Alignment.BottomCenter)
-                    .fillMaxWidth()
-                    .height(3.dp),
-                color = LaTienditaColors.AccentGold,
-                trackColor = Color.White.copy(alpha = 0.16f)
-            )
+        if (autoPlayState != null) {
+            if (!isWebtoon) {
+                LinearProgressIndicator(
+                    progress = { autoPlayState.progress },
+                    modifier = Modifier
+                        .align(Alignment.BottomCenter)
+                        .fillMaxWidth()
+                        .height(3.dp),
+                    color = LaTienditaColors.AccentGold,
+                    trackColor = Color.White.copy(alpha = 0.16f)
+                )
+            } else if (!state.showHud) {
+                Surface(
+                    onClick = onCycleAutoPlaySpeed,
+                    shape = RoundedCornerShape(50),
+                    color = LaTienditaColors.HudGlass,
+                    border = BorderStroke(1.dp, LaTienditaColors.AccentGold.copy(alpha = 0.45f)),
+                    modifier = Modifier
+                        .align(Alignment.BottomEnd)
+                        .systemBarsPadding()
+                        .padding(end = 14.dp, bottom = 14.dp)
+                ) {
+                    Text(
+                        text = "Auto-scroll ${autoPlayState.speed.label} ↻",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = LaTienditaColors.AccentGold,
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
+                    )
+                }
+            }
         }
 
         // HUD Contextual (Top Bar + Floating Minimalist Bottom Bar)
@@ -797,7 +818,7 @@ private fun ReaderSettingsSheet(
                 // Margen de zoom en globos
                 SettingSliderItem(
                     label = "Ampliación máxima en globos",
-                    valueText = String.format("%.2fx", settings.bubbleMaxZoom),
+                    valueText = String.format(Locale.US, "%.2fx", settings.bubbleMaxZoom),
                     value = settings.bubbleMaxZoom,
                     range = 1.4f..2.5f,
                     onValueChange = { v -> onUpdateSettings { it.copy(bubbleMaxZoom = v) } }
