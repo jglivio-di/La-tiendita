@@ -1,1 +1,8 @@
-Modelos en esta carpeta: panel_detector.tflite (1 clase: panel) y bubble_detector.tflite (1 clase: bubble). Lo que falte lo cubre el detector heuristico (ver MainActivity.buildDetector).
+Modelos TFLite soportados en app/src/main/assets/ (Ensemble con fusión WBF + NMS sin duplicar pasos):
+- Viñetas (cómic/general): panel_detector.tflite  (1 clase: panel)
+- Viñetas (especialista manga): manga-panel-detector-yolo26n.tflite  (1 clase: panel)
+- Globos (general): bubble_detector.tflite  (1 clase: bubble)
+- Globos (YOLOv4 Seeneva): yolo_seeneva.tflite  (1 clase: bubble)
+
+Todos los modelos presentes en esta carpeta se cargan y fusionan automáticamente (ver MainActivity.buildDetectorBundle).
+Si falta toda una categoría (viñetas o globos), se cubre con HeuristicComicObjectDetector.

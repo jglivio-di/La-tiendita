@@ -2,16 +2,59 @@ package com.thehub.reader.vision
 
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Rect
+import com.thehub.reader.model.BubbleLeafComponent
 import com.thehub.reader.model.CameraStep
 import com.thehub.reader.model.DetectedBubble
 import com.thehub.reader.model.DetectedPanel
 import com.thehub.reader.model.OrderedBubble
 import com.thehub.reader.model.OrderedPageLayout
+import com.thehub.reader.model.PageComponent
+import com.thehub.reader.model.PageRootComponent
+import com.thehub.reader.model.PanelCompositeComponent
 import com.thehub.reader.model.RawPoint
 import com.thehub.reader.model.ReadingDirection
+import com.thehub.reader.model.SpreadHalfComponent
 import com.thehub.reader.model.ViewStyleMode
 import kotlin.math.max
 import kotlin.math.min
+
+/**
+ * Patrón Strategy (GoF Cap. 2.3 / Cap. 5):
+ * Encapsula la regla de ordenamiento espacial de viñetas y globos según la tradición editorial
+ * (`LtrComicReadingStrategy` occidental vs `RtlMangaReadingStrategy` manga), evitando
+ * condicionales duplicados dentro del corte XY recursivo.
+ */
+interface ReadingOrderStrategy {
+    val direction: ReadingDirection
+    fun orderColumns(columns: List<List<DetectedPanel>>): List<List<DetectedPanel>>
+    fun sortPanelRow(row: List<DetectedPanel>): List<DetectedPanel>
+    fun sortBubbleBand(band: List<DetectedBubble>): List<DetectedBubble>
+}
+
+object LtrComicReadingStrategy : ReadingOrderStrategy {
+    override val direction: ReadingDirection = ReadingDirection.LTR
+
+    override fun orderColumns(columns: List<List<DetectedPanel>>): List<List<DetectedPanel>> = columns
+
+    override fun sortPanelRow(row: List<DetectedPanel>): List<DetectedPanel> =
+        row.sortedWith(compareBy<DetectedPanel> { it.bounds.left }.thenBy { it.bounds.top })
+
+    override fun sortBubbleBand(band: List<DetectedBubble>): List<DetectedBubble> =
+        band.sortedBy { it.bounds.left }
+}
+
+object RtlMangaReadingStrategy : ReadingOrderStrategy {
+    override val direction: ReadingDirection = ReadingDirection.RTL
+
+    override fun orderColumns(columns: List<List<DetectedPanel>>): List<List<DetectedPanel>> =
+        columns.asReversed()
+
+    override fun sortPanelRow(row: List<DetectedPanel>): List<DetectedPanel> =
+        row.sortedWith(compareByDescending<DetectedPanel> { it.bounds.right }.thenBy { it.bounds.top })
+
+    override fun sortBubbleBand(band: List<DetectedBubble>): List<DetectedBubble> =
+        band.sortedByDescending { it.bounds.right }
+}
 
 object ReadingOrderSorter {
 
@@ -20,12 +63,16 @@ object ReadingOrderSorter {
     /** Id reservado para la "viñeta" sintética que cubre toda la página (splash pages). */
     const val FULL_PAGE_PANEL_ID = 0
 
+    fun strategyFor(direction: ReadingDirection): ReadingOrderStrategy =
+        if (direction == ReadingDirection.RTL) RtlMangaReadingStrategy else LtrComicReadingStrategy
+
     fun sortPage(
         rawPanels: List<DetectedPanel>,
         rawBubbles: List<DetectedBubble>,
         direction: ReadingDirection,
         pageAspectRatio: Float = 0.67f
     ): OrderedPageLayout {
+        val strategy = strategyFor(direction)
         val isDoubleSpread = pageAspectRatio >= 1.15f
         val basePanels = if (rawPanels.isEmpty() && rawBubbles.isNotEmpty()) {
             listOf(fullPagePanel())
@@ -38,7 +85,7 @@ object ReadingOrderSorter {
         } else {
             basePanels
         }
-        val orderedPanels = sortPanels(spreadPanels, direction, isDoubleSpread, rawBubbles)
+        val orderedPanels = sortPanels(spreadPanels, strategy, isDoubleSpread, rawBubbles)
 
         val bubblesByPanel = mutableMapOf<Int, MutableList<DetectedBubble>>()
         orderedPanels.forEach { panel -> bubblesByPanel[panel.id] = mutableListOf() }
@@ -49,22 +96,64 @@ object ReadingOrderSorter {
         }
 
         val finalBubblesByPanel = bubblesByPanel.mapValues { (panelId, list) ->
-            sortBubblesInPanel(list, direction).mapIndexed { idx, b ->
+            sortBubblesInPanel(list, strategy).mapIndexed { idx, b ->
                 OrderedBubble(bubble = b, panelId = panelId, orderInPanel = idx)
             }
         }
 
+        val rootComposite = buildCompositeTree(
+            orderedPanels = orderedPanels,
+            bubblesByPanel = finalBubblesByPanel,
+            rawBubbles = rawBubbles,
+            direction = direction,
+            isDoubleSpread = isDoubleSpread
+        )
+
         return OrderedPageLayout(
             panels = orderedPanels,
-            bubblesByPanel = finalBubblesByPanel
+            bubblesByPanel = finalBubblesByPanel,
+            rootComponent = rootComposite
         )
     }
 
-    /**
-     * Si la página es una doble página (aspecto apaisado >= 1.15) o tiene un panel panorámico
-     * que cruza ambos lados, calcula una línea de corte X cerca del centro evitando atravesar
-     * cualquier globo de diálogo (bubble-aware cut).
-     */
+    private fun buildCompositeTree(
+        orderedPanels: List<DetectedPanel>,
+        bubblesByPanel: Map<Int, List<OrderedBubble>>,
+        rawBubbles: List<DetectedBubble>,
+        direction: ReadingDirection,
+        isDoubleSpread: Boolean
+    ): PageRootComponent {
+        val panelNodes = orderedPanels.map { panel ->
+            val leaves = bubblesByPanel[panel.id].orEmpty().map { BubbleLeafComponent(it) }
+            PanelCompositeComponent(
+                panel = panel,
+                isSyntheticFullPage = (panel.id == FULL_PAGE_PANEL_ID),
+                bubbleLeaves = leaves
+            )
+        }
+
+        val children: List<PageComponent> = if (isDoubleSpread && panelNodes.size > 1) {
+            val cutX = findBubbleAwareCutX(0f, 1f, rawBubbles)
+            val leftNodes = panelNodes.filter { it.bounds.center.x <= cutX }
+            val rightNodes = panelNodes.filter { it.bounds.center.x > cutX }
+            if (leftNodes.isNotEmpty() && rightNodes.isNotEmpty()) {
+                val leftHalf = SpreadHalfComponent(Rect(0f, 0f, cutX, 1f), leftNodes)
+                val rightHalf = SpreadHalfComponent(Rect(cutX, 0f, 1f, 1f), rightNodes)
+                if (direction == ReadingDirection.RTL) listOf(rightHalf, leftHalf) else listOf(leftHalf, rightHalf)
+            } else {
+                panelNodes
+            }
+        } else {
+            panelNodes
+        }
+
+        return PageRootComponent(
+            direction = direction,
+            isDoubleSpread = isDoubleSpread,
+            children = children
+        )
+    }
+
     private fun splitDoubleSpreadPanels(
         panels: List<DetectedPanel>,
         bubbles: List<DetectedBubble>,
@@ -73,7 +162,6 @@ object ReadingOrderSorter {
         val out = mutableListOf<DetectedPanel>()
         var nextSynthId = (panels.maxOfOrNull { it.id } ?: 0) + 100
 
-        // Caso sin viñetas en página doble: crea dos medias páginas limpias sin cortar globos.
         if (panels.isEmpty()) {
             val cutX = findBubbleAwareCutX(0f, 1f, bubbles)
             out.add(rectPanel(nextSynthId++, Rect(0f, 0f, cutX, 1f)))
@@ -114,7 +202,6 @@ object ReadingOrderSorter {
             var overlapPenalty = 0f
             for (b in bubbles) {
                 if (x > b.bounds.left - 0.008f && x < b.bounds.right + 0.008f) {
-                    // Penaliza cortar un globo; menor penalización cerca de su borde si es inevitable
                     val distFromEdge = min(x - b.bounds.left, b.bounds.right - x).coerceAtLeast(0f)
                     overlapPenalty += 1f + distFromEdge * 10f
                 }
@@ -158,62 +245,39 @@ object ReadingOrderSorter {
         var stepIndex = 0
         steps.add(CameraStep.FullPage)
 
-        val allBubbles = layout.bubblesByPanel.values.flatten().map { it.bubble }
-        for (panel in layout.panels) {
-            val bubbles = layout.bubblesByPanel[panel.id].orEmpty()
-            if (panel.id != FULL_PAGE_PANEL_ID) {
-                // Expandir el recorte de la viñeta para incluir todos sus globos + cualquier globo
-                // fronterizo que solape >= 20% con la viñeta, más margen protector para no mutilar diálogos.
-                var effLeft = panel.bounds.left
-                var effTop = panel.bounds.top
-                var effRight = panel.bounds.right
-                var effBottom = panel.bounds.bottom
+        val root = layout.rootComponent
+        val panelNodes: List<PanelCompositeComponent> = root?.panelComponents() ?: layout.panels.map { panel ->
+            PanelCompositeComponent(
+                panel = panel,
+                isSyntheticFullPage = (panel.id == FULL_PAGE_PANEL_ID),
+                bubbleLeaves = layout.bubblesByPanel[panel.id].orEmpty().map { BubbleLeafComponent(it) }
+            )
+        }
+        val allBubbles = panelNodes.flatMap { it.collectBubbles() }.map { it.bubble }
 
-                for (ob in bubbles) {
-                    val bb = ob.bubble.bounds
-                    if (bb.left < effLeft) effLeft = bb.left
-                    if (bb.top < effTop) effTop = bb.top
-                    if (bb.right > effRight) effRight = bb.right
-                    if (bb.bottom > effBottom) effBottom = bb.bottom
-                }
-                for (b in allBubbles) {
-                    val bArea = (b.bounds.width * b.bounds.height).coerceAtLeast(1e-6f)
-                    if (intersectionArea(panel.bounds, b.bounds) / bArea >= 0.20f) {
-                        if (b.bounds.left < effLeft) effLeft = b.bounds.left
-                        if (b.bounds.top < effTop) effTop = b.bounds.top
-                        if (b.bounds.right > effRight) effRight = b.bounds.right
-                        if (b.bounds.bottom > effBottom) effBottom = b.bounds.bottom
-                    }
-                }
-
-                val pad = 0.012f
-                val expandedBounds = Rect(
-                    left = (effLeft - pad).coerceIn(0f, 1f),
-                    top = (effTop - pad).coerceIn(0f, 1f),
-                    right = (effRight + pad).coerceIn(0f, 1f),
-                    bottom = (effBottom + pad).coerceIn(0f, 1f)
-                )
-
+        for (panelNode in panelNodes) {
+            if (!panelNode.isSyntheticFullPage) {
+                val expandedBounds = panelNode.computeExpandedCameraBounds(allBubbles)
                 stepIndex++
                 steps.add(
                     CameraStep.PanelFocus(
                         index = stepIndex,
-                        panelId = panel.id,
+                        panelId = panelNode.panel.id,
                         normalizedBounds = expandedBounds,
-                        normalizedPolygon = panel.polygon,
-                        hasBubbles = bubbles.isNotEmpty()
+                        normalizedPolygon = panelNode.polygon,
+                        hasBubbles = panelNode.bubbleLeaves.isNotEmpty()
                     )
                 )
             }
 
             if (viewMode == ViewStyleMode.GUIDED) {
-                for (orderedBubble in bubbles) {
-                    val b = orderedBubble.bubble
+                for (leaf in panelNode.bubbleLeaves) {
+                    val b = leaf.orderedBubble.bubble
                     stepIndex++
                     steps.add(
                         CameraStep.BubbleZoom(
                             index = stepIndex,
-                            panelId = panel.id,
+                            panelId = panelNode.panel.id,
                             bubbleId = b.id,
                             normalizedBounds = b.bounds,
                             normalizedPolygon = b.polygon,
@@ -226,15 +290,9 @@ object ReadingOrderSorter {
         return steps
     }
 
-    /**
-     * Orden de viñetas por corte XY recursivo: se corta en calles horizontales (filas, de arriba
-     * abajo); si no hay, en verticales (columnas, según LTR/RTL); y se repite dentro de cada bloque.
-     * Resuelve el caso de una viñeta alta junto a otras apiladas, que el agrupado por filas rompía.
-     * Si no hay un corte limpio (viñetas solapadas o diagonales) cae al agrupado por filas.
-     */
     private fun sortPanels(
         panels: List<DetectedPanel>,
-        direction: ReadingDirection,
+        strategy: ReadingOrderStrategy,
         isDoubleSpread: Boolean = false,
         bubbles: List<DetectedBubble> = emptyList()
     ): List<DetectedPanel> {
@@ -243,38 +301,32 @@ object ReadingOrderSorter {
             val leftHalf = panels.filter { it.bounds.center.x <= cutX }
             val rightHalf = panels.filter { it.bounds.center.x > cutX }
             if (leftHalf.isNotEmpty() && rightHalf.isNotEmpty()) {
-                val first = if (direction == ReadingDirection.RTL) rightHalf else leftHalf
-                val second = if (direction == ReadingDirection.RTL) leftHalf else rightHalf
-                return xyCut(first, direction, depth = 0) + xyCut(second, direction, depth = 0)
+                val first = if (strategy.direction == ReadingDirection.RTL) rightHalf else leftHalf
+                val second = if (strategy.direction == ReadingDirection.RTL) leftHalf else rightHalf
+                return xyCut(first, strategy, depth = 0) + xyCut(second, strategy, depth = 0)
             }
         }
-        return xyCut(panels, direction, depth = 0)
+        return xyCut(panels, strategy, depth = 0)
     }
 
     private fun xyCut(
         items: List<DetectedPanel>,
-        direction: ReadingDirection,
+        strategy: ReadingOrderStrategy,
         depth: Int
     ): List<DetectedPanel> {
         if (items.size <= 1) return items
-        if (depth > 8) return sortPanelsByRows(items, direction)
+        if (depth > 8) return sortPanelsByRows(items, strategy)
 
         val rows = splitByGaps(items, horizontalAxis = false)
-        if (rows.size > 1) return rows.flatMap { xyCut(it, direction, depth + 1) }
+        if (rows.size > 1) return rows.flatMap { xyCut(it, strategy, depth + 1) }
 
         val columns = splitByGaps(items, horizontalAxis = true)
         if (columns.size > 1) {
-            val ordered = if (direction == ReadingDirection.RTL) columns.reversed() else columns
-            return ordered.flatMap { xyCut(it, direction, depth + 1) }
+            return strategy.orderColumns(columns).flatMap { xyCut(it, strategy, depth + 1) }
         }
-        return sortPanelsByRows(items, direction)
+        return sortPanelsByRows(items, strategy)
     }
 
-    /**
-     * Agrupa por huecos libres a lo largo de un eje. horizontalAxis=true mide en X (devuelve
-     * columnas de izquierda a derecha); false mide en Y (devuelve filas de arriba hacia abajo).
-     * Tolera un solapamiento mínimo por ruido del detector.
-     */
     private fun splitByGaps(
         items: List<DetectedPanel>,
         horizontalAxis: Boolean
@@ -299,7 +351,7 @@ object ReadingOrderSorter {
 
     private fun sortPanelsByRows(
         panels: List<DetectedPanel>,
-        direction: ReadingDirection
+        strategy: ReadingOrderStrategy
     ): List<DetectedPanel> {
         if (panels.size <= 1) return panels
 
@@ -321,21 +373,12 @@ object ReadingOrderSorter {
             row.map { it.bounds.center.y }.average()
         }
 
-        return sortedRows.flatMap { row ->
-            when (direction) {
-                ReadingDirection.LTR -> row.sortedWith(
-                    compareBy<DetectedPanel> { it.bounds.left }.thenBy { it.bounds.top }
-                )
-                ReadingDirection.RTL -> row.sortedWith(
-                    compareByDescending<DetectedPanel> { it.bounds.right }.thenBy { it.bounds.top }
-                )
-            }
-        }
+        return sortedRows.flatMap { row -> strategy.sortPanelRow(row) }
     }
 
     private fun sortBubblesInPanel(
         bubbles: List<DetectedBubble>,
-        direction: ReadingDirection
+        strategy: ReadingOrderStrategy
     ): List<DetectedBubble> {
         if (bubbles.size <= 1) return bubbles
 
@@ -357,12 +400,7 @@ object ReadingOrderSorter {
             band.map { it.bounds.top }.average()
         }
 
-        return sortedBands.flatMap { band ->
-            when (direction) {
-                ReadingDirection.LTR -> band.sortedBy { it.bounds.left }
-                ReadingDirection.RTL -> band.sortedByDescending { it.bounds.right }
-            }
-        }
+        return sortedBands.flatMap { band -> strategy.sortBubbleBand(band) }
     }
 
     private fun findBestPanelForBubble(
@@ -372,23 +410,19 @@ object ReadingOrderSorter {
         if (panels.isEmpty()) return null
         val center = bubble.bounds.center
 
-        // 1) Viñetas que contienen el centro del globo; si hay varias, la más chica (la más específica)
         panels.filter { containsPoint(it, center) }
             .minByOrNull { it.bounds.width * it.bounds.height }
             ?.let { return it }
 
-        // 2) Mayor intersección
         panels
             .map { panel -> panel to intersectionArea(bubble.bounds, panel.bounds) }
             .filter { (_, area) -> area > 0f }
             .maxByOrNull { (_, area) -> area }
             ?.let { return it.first }
 
-        // 3) Respaldo: la viñeta más cercana. Antes el globo se descartaba en silencio.
         return panels.minByOrNull { distanceToRect(center, it.bounds) }
     }
 
-    /** Polígono real si la viñeta no es un rectángulo (más de 4 puntos); si no, su recuadro. */
     private fun containsPoint(panel: DetectedPanel, p: Offset): Boolean =
         if (panel.polygon.size > 4) {
             BubbleSplitter.isPointInPolygon(p.x, p.y, panel.polygon)

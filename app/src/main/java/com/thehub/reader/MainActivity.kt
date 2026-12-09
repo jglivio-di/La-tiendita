@@ -29,13 +29,15 @@ import com.thehub.reader.ui.ComicReaderScreen
 import com.thehub.reader.ui.LibraryHubScreen
 import com.thehub.reader.ui.theme.LaTienditaTheme
 import com.thehub.reader.viewmodel.ReaderViewModel
+import com.thehub.reader.vision.CachedPageVisionAnalyzer
 import com.thehub.reader.vision.ComicObjectDetector
-import com.thehub.reader.vision.CompositeComicObjectDetector
+import com.thehub.reader.vision.EnsembleComicObjectDetector
 import com.thehub.reader.vision.HeuristicComicObjectDetector
 import com.thehub.reader.vision.LocalPageVisionAnalyzer
 import com.thehub.reader.vision.MlKitBubbleOcrEngine
 import com.thehub.reader.vision.TfliteComicObjectDetector
 import com.thehub.reader.vision.VisionDiskCache
+import com.thehub.reader.vision.YoloV4BubbleDetector
 
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -52,17 +54,35 @@ class MainActivity : ComponentActivity() {
             val viewModel: ReaderViewModel = viewModel(
                 factory = viewModelFactory {
                     initializer {
-                        ReaderViewModel(
-                            initialSource = DemoSampleComicSource(),
-                            prefs = ReaderPreferences(appContext),
-                            libraryRepo = ComicLibraryRepository(appContext),
-                            visionDiskCache = VisionDiskCache(appContext),
-                            appContext = appContext,
-                            visionAnalyzer = LocalPageVisionAnalyzer(
-                                detector = buildDetector(appContext),
+                        val prefs = ReaderPreferences(appContext)
+                        val diskCache = VisionDiskCache(appContext)
+                        val detectorBundle = buildDetectorBundle(appContext)
+
+                        lateinit var vmRef: ReaderViewModel
+                        val decoratedAnalyzer = CachedPageVisionAnalyzer(
+                            delegate = LocalPageVisionAnalyzer(
+                                detector = detectorBundle.detector,
                                 ocrEngine = MlKitBubbleOcrEngine()
-                            )
+                            ),
+                            diskCache = diskCache,
+                            fingerprintProvider = {
+                                prefs.lastOpenedComicId ?: "demo_sample_v1"
+                            },
+                            detectorSignature = detectorBundle.signature
                         )
+
+                        vmRef = ReaderViewModel(
+                            initialSource = DemoSampleComicSource(),
+                            prefs = prefs,
+                            libraryRepo = ComicLibraryRepository(appContext),
+                            visionDiskCache = diskCache,
+                            appContext = appContext,
+                            visionAnalyzer = decoratedAnalyzer,
+                            onDirectionChanged = { newDir ->
+                                detectorBundle.ensemble?.activeDirection = newDir
+                            }
+                        )
+                        vmRef
                     }
                 }
             )
@@ -141,34 +161,120 @@ class MainActivity : ComponentActivity() {
 }
 
 private const val PANEL_MODEL_ASSET = "panel_detector.tflite"
+private const val MANGA_PANEL_MODEL_ASSET = "manga-panel-detector-yolo26n.tflite"
 private const val BUBBLE_MODEL_ASSET = "bubble_detector.tflite"
+private const val SEENEva_BUBBLE_MODEL_ASSET = "yolo_seeneva.tflite"
 private const val LOG_TAG = "TheHub"
 
-private fun buildDetector(appContext: Context): ComicObjectDetector {
-    val panelModel = loadTfliteDetectorIfAvailable(appContext, PANEL_MODEL_ASSET, "panel")
-    val bubbleModel = loadTfliteDetectorIfAvailable(appContext, BUBBLE_MODEL_ASSET, "bubble")
-    val heuristic = HeuristicComicObjectDetector()
+private data class DetectorBundle(
+    val detector: ComicObjectDetector,
+    val ensemble: EnsembleComicObjectDetector?,
+    val signature: String
+)
 
-    Log.i(
-        LOG_TAG,
-        "Detector: viñetas=${if (panelModel != null) "TFLite" else "heurístico"}, " +
-            "globos=${if (bubbleModel != null) "TFLite" else "heurístico"}"
-    )
-    if (panelModel == null && bubbleModel == null) return heuristic
+private fun buildDetectorBundle(appContext: Context): DetectorBundle {
+    val entries = mutableListOf<EnsembleComicObjectDetector.ModelEntry>()
+    val activeIds = mutableListOf<String>()
 
-    return CompositeComicObjectDetector(
-        panelDetector = panelModel ?: heuristic,
-        bubbleDetector = bubbleModel ?: heuristic
+    // 1) Detectores de viñetas (occidental + especialista en manga)
+    loadYoloDetectorIfAvailable(appContext, PANEL_MODEL_ASSET, "panel")?.let { model ->
+        entries.add(
+            EnsembleComicObjectDetector.ModelEntry(
+                id = "panel_v1",
+                detector = model,
+                allowedLabels = setOf("panel"),
+                ltrWeight = 1.25f,
+                rtlWeight = 0.95f
+            )
+        )
+        activeIds.add("panel_v1")
+    }
+    loadYoloDetectorIfAvailable(appContext, MANGA_PANEL_MODEL_ASSET, "panel")?.let { model ->
+        entries.add(
+            EnsembleComicObjectDetector.ModelEntry(
+                id = "manga_panel_yolo26n",
+                detector = model,
+                allowedLabels = setOf("panel"),
+                ltrWeight = 0.90f,
+                rtlWeight = 1.35f
+            )
+        )
+        activeIds.add("manga_panel_yolo26n")
+    }
+
+    // 2) Detectores de globos (YOLO general + YOLOv4 Seeneva)
+    loadYoloDetectorIfAvailable(appContext, BUBBLE_MODEL_ASSET, "bubble")?.let { model ->
+        entries.add(
+            EnsembleComicObjectDetector.ModelEntry(
+                id = "bubble_v1",
+                detector = model,
+                allowedLabels = setOf("bubble"),
+                ltrWeight = 1.15f,
+                rtlWeight = 1.05f
+            )
+        )
+        activeIds.add("bubble_v1")
+    }
+    loadYoloV4BubbleDetectorIfAvailable(appContext, SEENEva_BUBBLE_MODEL_ASSET)?.let { model ->
+        entries.add(
+            EnsembleComicObjectDetector.ModelEntry(
+                id = "yolo_seeneva",
+                detector = model,
+                allowedLabels = setOf("bubble"),
+                ltrWeight = 1.00f,
+                rtlWeight = 1.25f
+            )
+        )
+        activeIds.add("yolo_seeneva")
+    }
+
+    val hasPanelModel = entries.any { "panel" in it.allowedLabels }
+    val hasBubbleModel = entries.any { "bubble" in it.allowedLabels }
+
+    if (!hasPanelModel || !hasBubbleModel) {
+        val heuristic = HeuristicComicObjectDetector()
+        val missingLabels = buildSet {
+            if (!hasPanelModel) add("panel")
+            if (!hasBubbleModel) add("bubble")
+        }
+        entries.add(
+            EnsembleComicObjectDetector.ModelEntry(
+                id = "heuristic",
+                detector = heuristic,
+                allowedLabels = missingLabels,
+                ltrWeight = 1.0f,
+                rtlWeight = 1.0f
+            )
+        )
+        activeIds.add("heuristic")
+    }
+
+    val signature = activeIds.joinToString("+").ifEmpty { "heuristic" }
+    Log.i(LOG_TAG, "Ensemble activo [$signature] (${entries.size} detectores)")
+
+    if (entries.size == 1) {
+        return DetectorBundle(
+            detector = entries.first().detector,
+            ensemble = null,
+            signature = signature
+        )
+    }
+
+    val ensemble = EnsembleComicObjectDetector(entries = entries)
+    return DetectorBundle(
+        detector = ensemble,
+        ensemble = ensemble,
+        signature = signature
     )
 }
 
-private fun loadTfliteDetectorIfAvailable(
+private fun loadYoloDetectorIfAvailable(
     appContext: Context,
     assetName: String,
     label: String
 ): ComicObjectDetector? {
     if (!appContext.hasAsset(assetName)) {
-        Log.w(LOG_TAG, "No está $assetName en assets/")
+        Log.i(LOG_TAG, "Modelo opcional $assetName no presente en assets/")
         return null
     }
     return try {
@@ -179,11 +285,27 @@ private fun loadTfliteDetectorIfAvailable(
     }
 }
 
+private fun loadYoloV4BubbleDetectorIfAvailable(
+    appContext: Context,
+    assetName: String
+): ComicObjectDetector? {
+    if (!appContext.hasAsset(assetName)) {
+        Log.i(LOG_TAG, "Modelo opcional $assetName no presente en assets/")
+        return null
+    }
+    return try {
+        YoloV4BubbleDetector.fromAsset(appContext, assetName, labels = listOf("bubble"))
+    } catch (e: Exception) {
+        Log.w(LOG_TAG, "Error cargando YOLOv4 $assetName: ${e.message}")
+        null
+    }
+}
+
 private fun Context.hasAsset(fileName: String): Boolean =
     try {
         assets.open(fileName).close()
         true
-    } catch (e: Exception) {
+    } catch (_: Exception) {
         false
     }
 

@@ -10,12 +10,13 @@ import com.thehub.reader.library.ComicLibraryRepository
 import com.thehub.reader.model.AppScreen
 import com.thehub.reader.model.AutoPlaySpeed
 import com.thehub.reader.model.CameraStep
+import com.thehub.reader.model.CameraStepIterator
 import com.thehub.reader.model.DetectedBubble
 import com.thehub.reader.model.DetectedPanel
 import com.thehub.reader.model.LibraryComicEntry
 import com.thehub.reader.model.ManualCameraTransform
 import com.thehub.reader.model.PageReaderUiState
-import com.thehub.reader.model.ReaderMode
+import com.thehub.reader.model.ReaderModeState
 import com.thehub.reader.model.ReaderSettings
 import com.thehub.reader.model.ReadingDirection
 import com.thehub.reader.model.ViewStyleMode
@@ -24,6 +25,7 @@ import com.thehub.reader.render.DirectHighResRegionCapableSource
 import com.thehub.reader.render.HighResRegionCapableSource
 import com.thehub.reader.render.HighResRegionRenderer
 import com.thehub.reader.source.DemoSampleComicSource
+import com.thehub.reader.vision.CachedPageVisionAnalyzer
 import com.thehub.reader.vision.ReadingOrderSorter
 import com.thehub.reader.vision.VisionDiskCache
 import kotlinx.coroutines.CancellationException
@@ -62,12 +64,29 @@ class ReaderViewModel(
     private val prefs: ReaderPreferences? = null,
     private val libraryRepo: ComicLibraryRepository? = null,
     private val visionDiskCache: VisionDiskCache? = null,
-    appContext: Context? = null
+    appContext: Context? = null,
+    private val onDirectionChanged: ((ReadingDirection) -> Unit)? = null
 ) : ViewModel() {
 
     private var pageSource: ComicPageSource = initialSource
     private val regionRenderer = HighResRegionRenderer(appContext)
     private var activeUriString: String = ""
+
+    // Iterator (GoF) para recorrer CameraStep y State Machine (GoF) para transiciones de ReaderMode
+    private val stepIterator = CameraStepIterator()
+    private var modeState: ReaderModeState = ReaderModeState.GuidedState
+
+    // Decorator (GoF): si el analizador recibido aún no tiene caché multinivel, lo envolvemos aquí
+    private val effectiveVisionAnalyzer: PageVisionAnalyzer =
+        if (visionAnalyzer is CachedPageVisionAnalyzer) {
+            visionAnalyzer
+        } else {
+            CachedPageVisionAnalyzer(
+                delegate = visionAnalyzer,
+                diskCache = visionDiskCache,
+                fingerprintProvider = { pageSource.fingerprint }
+            )
+        }
 
     private val _uiState = MutableStateFlow(
         PageReaderUiState(
@@ -90,9 +109,9 @@ class ReaderViewModel(
     private var prefetchJob: Job? = null
     private var regionJob: Job? = null
     private var previewJob: Job? = null
-    private var resumeToAutoPlaySpeed: AutoPlaySpeed? = null
 
     init {
+        onDirectionChanged?.invoke(pageSource.defaultDirection)
         viewModelScope.launch {
             val items = libraryRepo?.getAll().orEmpty()
             _uiState.update { it.copy(libraryComics = items) }
@@ -146,11 +165,14 @@ class ReaderViewModel(
         pageBitmapCache.clear()
         thumbnailCache.evictAll()
         regionRenderer.clear()
-        resumeToAutoPlaySpeed = null
 
         val oldSource = pageSource
         pageSource = newSource
         if (oldSource !== newSource) oldSource.close()
+
+        onDirectionChanged?.invoke(newSource.defaultDirection)
+        modeState = ReaderModeState.GuidedState
+        stepIterator.replaceSteps(listOf(CameraStep.FullPage), preserveIndex = false)
 
         val startPage = prefs?.lastPage(newSource.id, newSource.pageCount) ?: 0
         val startStep = prefs?.lastStep(newSource.id, newSource.pageCount) ?: 0
@@ -172,10 +194,10 @@ class ReaderViewModel(
                 scrubberPreviewBitmap = null,
                 direction = newSource.defaultDirection,
                 viewMode = savedViewMode,
-                steps = listOf(CameraStep.FullPage),
-                currentStepIndex = 0,
+                steps = stepIterator.allSteps,
+                currentStepIndex = stepIterator.currentIndex,
                 isPeekingFullPage = false,
-                mode = ReaderMode.Guided,
+                mode = modeState.uiMode,
                 showHud = false,
                 showGestureHint = showHint,
                 errorMessage = null,
@@ -212,6 +234,8 @@ class ReaderViewModel(
         pageBitmapCache.clear()
         thumbnailCache.evictAll()
         regionRenderer.clear()
+        modeState = ReaderModeState.GuidedState
+
         _uiState.update {
             it.copy(
                 activeScreen = AppScreen.LIBRARY,
@@ -220,7 +244,7 @@ class ReaderViewModel(
                 scrubberPreviewPage = null,
                 scrubberPreviewBitmap = null,
                 showHud = false,
-                mode = ReaderMode.Guided,
+                mode = modeState.uiMode,
                 errorMessage = null
             )
         }
@@ -233,7 +257,8 @@ class ReaderViewModel(
     fun onRemoveLibraryEntry(entry: LibraryComicEntry) {
         viewModelScope.launch {
             val updated = libraryRepo?.removeComic(entry.id).orEmpty()
-            visionDiskCache?.deleteComicCache(entry.id)
+            (effectiveVisionAnalyzer as? CachedPageVisionAnalyzer)?.deletePersistedComic(entry.id)
+                ?: visionDiskCache?.deleteComicCache(entry.id)
             _uiState.update { it.copy(libraryComics = updated) }
         }
     }
@@ -336,11 +361,12 @@ class ReaderViewModel(
                     val layout = ReadingOrderSorter.sortPage(cached.first, cached.second, state.direction, aspect)
                     ReadingOrderSorter.buildCameraSteps(layout, newMode, isCoverPage = (state.pageIndex == 0))
                 }
+                stepIterator.replaceSteps(rebuiltSteps, preserveIndex = true)
                 _uiState.update {
                     it.copy(
                         viewMode = newMode,
-                        steps = rebuiltSteps,
-                        currentStepIndex = it.currentStepIndex.coerceIn(0, (rebuiltSteps.size - 1).coerceAtLeast(0))
+                        steps = stepIterator.allSteps,
+                        currentStepIndex = stepIterator.currentIndex
                     )
                 }
             }
@@ -352,15 +378,9 @@ class ReaderViewModel(
     fun onUpdateSettings(transform: (ReaderSettings) -> ReaderSettings) {
         val updated = transform(_uiState.value.settings)
         prefs?.saveSettings(updated)
+        modeState = modeState.onSettingsSpeedChanged(updated.defaultAutoPlaySpeed)
         _uiState.update { state ->
-            val updatedMode = if (state.mode is ReaderMode.AutoPlay &&
-                updated.defaultAutoPlaySpeed != state.settings.defaultAutoPlaySpeed
-            ) {
-                state.mode.copy(speed = updated.defaultAutoPlaySpeed)
-            } else {
-                state.mode
-            }
-            state.copy(settings = updated, mode = updatedMode)
+            state.copy(settings = updated, mode = modeState.uiMode)
         }
     }
 
@@ -371,7 +391,7 @@ class ReaderViewModel(
     override fun onCleared() {
         regionRenderer.clear()
         pageSource.close()
-        (visionAnalyzer as? java.io.Closeable)?.close()
+        (effectiveVisionAnalyzer as? java.io.Closeable)?.close()
         super.onCleared()
     }
 
@@ -394,6 +414,8 @@ class ReaderViewModel(
 
         loadJob?.cancel()
         regionJob?.cancel()
+        stepIterator.replaceSteps(listOf(CameraStep.FullPage), preserveIndex = false)
+
         loadJob = viewModelScope.launch {
             _uiState.update { state ->
                 state.copy(
@@ -402,8 +424,8 @@ class ReaderViewModel(
                     isPeekingFullPage = false,
                     isLoadingPage = true,
                     errorMessage = null,
-                    steps = listOf(CameraStep.FullPage),
-                    currentStepIndex = 0
+                    steps = stepIterator.allSteps,
+                    currentStepIndex = stepIterator.currentIndex
                 )
             }
 
@@ -423,12 +445,15 @@ class ReaderViewModel(
                     }
                 }
 
-                val resolvedStepIndex = when {
-                    restoredStepIndex != null -> restoredStepIndex.coerceIn(0, (steps.size - 1).coerceAtLeast(0))
-                    startAtLastStep -> (steps.size - 1).coerceAtLeast(0)
-                    else -> 0
+                stepIterator.replaceSteps(
+                    newSteps = steps,
+                    preserveIndex = false,
+                    startAtLast = startAtLastStep
+                )
+                if (restoredStepIndex != null) {
+                    stepIterator.jumpTo(restoredStepIndex)
                 }
-                prefs?.saveLastStep(pageSource.id, pageSource.pageCount, resolvedStepIndex)
+                prefs?.saveLastStep(pageSource.id, pageSource.pageCount, stepIterator.currentIndex)
 
                 _uiState.update { state ->
                     state.copy(
@@ -436,8 +461,8 @@ class ReaderViewModel(
                         pageBitmap = bitmap,
                         highResPatch = null,
                         isLoadingPage = false,
-                        steps = steps,
-                        currentStepIndex = resolvedStepIndex
+                        steps = stepIterator.allSteps,
+                        currentStepIndex = stepIterator.currentIndex
                     )
                 }
 
@@ -489,22 +514,21 @@ class ReaderViewModel(
         val state = _uiState.value
         if (state.isLoadingPage) return
 
-        val nextStepIndex = state.currentStepIndex + 1
-        if (nextStepIndex < state.steps.size) {
-            prefs?.saveLastStep(pageSource.id, pageSource.pageCount, nextStepIndex)
+        if (stepIterator.next() != null) {
+            prefs?.saveLastStep(pageSource.id, pageSource.pageCount, stepIterator.currentIndex)
+            modeState = modeState.onStepChanged()
             _uiState.update {
                 it.copy(
-                    currentStepIndex = nextStepIndex,
+                    currentStepIndex = stepIterator.currentIndex,
                     isPeekingFullPage = false,
-                    mode = resetAutoPlayProgressIfActive(it.mode)
+                    mode = modeState.uiMode
                 )
             }
         } else if (state.pageIndex + 1 < state.totalPages) {
             loadPage(initialPageIndex = state.pageIndex + 1, startAtLastStep = false)
         } else {
-            if (state.mode is ReaderMode.AutoPlay) {
-                _uiState.update { it.copy(mode = ReaderMode.Guided) }
-            }
+            modeState = modeState.onEndOfComicReached()
+            _uiState.update { it.copy(mode = modeState.uiMode) }
         }
     }
 
@@ -512,14 +536,14 @@ class ReaderViewModel(
         val state = _uiState.value
         if (state.isLoadingPage) return
 
-        val prevStepIndex = state.currentStepIndex - 1
-        if (prevStepIndex >= 0) {
-            prefs?.saveLastStep(pageSource.id, pageSource.pageCount, prevStepIndex)
+        if (stepIterator.previous() != null) {
+            prefs?.saveLastStep(pageSource.id, pageSource.pageCount, stepIterator.currentIndex)
+            modeState = modeState.onStepChanged()
             _uiState.update {
                 it.copy(
-                    currentStepIndex = prevStepIndex,
+                    currentStepIndex = stepIterator.currentIndex,
                     isPeekingFullPage = false,
-                    mode = resetAutoPlayProgressIfActive(it.mode)
+                    mode = modeState.uiMode
                 )
             }
         } else if (state.pageIndex - 1 >= 0) {
@@ -552,6 +576,7 @@ class ReaderViewModel(
         } else {
             ReadingDirection.LTR
         }
+        onDirectionChanged?.invoke(newDirection)
 
         if (activeUriString.isNotBlank() && libraryRepo != null) {
             viewModelScope.launch {
@@ -570,11 +595,12 @@ class ReaderViewModel(
                     val layout = ReadingOrderSorter.sortPage(cached.first, cached.second, newDirection, aspect)
                     ReadingOrderSorter.buildCameraSteps(layout, state.viewMode, isCoverPage = (state.pageIndex == 0))
                 }
+                stepIterator.replaceSteps(reorderedSteps, preserveIndex = false)
                 _uiState.update {
                     it.copy(
                         direction = newDirection,
-                        steps = reorderedSteps,
-                        currentStepIndex = 0
+                        steps = stepIterator.allSteps,
+                        currentStepIndex = stepIterator.currentIndex
                     )
                 }
             }
@@ -584,81 +610,32 @@ class ReaderViewModel(
     }
 
     fun onToggleAutoPlay() {
-        _uiState.update { state ->
-            when (state.mode) {
-                is ReaderMode.AutoPlay -> {
-                    resumeToAutoPlaySpeed = null
-                    state.copy(mode = ReaderMode.Guided)
-                }
-                is ReaderMode.Guided -> {
-                    state.copy(mode = ReaderMode.AutoPlay(speed = state.settings.defaultAutoPlaySpeed))
-                }
-                is ReaderMode.FreePinchPaused -> {
-                    val speed = resumeToAutoPlaySpeed ?: state.settings.defaultAutoPlaySpeed
-                    resumeToAutoPlaySpeed = null
-                    state.copy(mode = ReaderMode.AutoPlay(speed = speed))
-                }
-            }
-        }
+        modeState = modeState.onToggleAutoPlay(_uiState.value.settings.defaultAutoPlaySpeed)
+        _uiState.update { it.copy(mode = modeState.uiMode) }
     }
 
     fun onCycleAutoPlaySpeed() {
-        _uiState.update { state ->
-            val currentAuto = state.mode as? ReaderMode.AutoPlay ?: return@update state
-            state.copy(
-                mode = currentAuto.copy(
-                    speed = currentAuto.speed.next(),
-                    progress = 0f
-                )
-            )
-        }
+        modeState = modeState.onCycleAutoPlaySpeed()
+        _uiState.update { it.copy(mode = modeState.uiMode) }
     }
 
     fun onAutoPlayTick(remainingMs: Long, progress: Float) {
-        _uiState.update { state ->
-            val currentAuto = state.mode as? ReaderMode.AutoPlay ?: return@update state
-            state.copy(
-                mode = currentAuto.copy(
-                    remainingMillis = remainingMs,
-                    progress = progress
-                )
-            )
-        }
+        modeState = modeState.onAutoPlayTick(remainingMs, progress)
+        _uiState.update { it.copy(mode = modeState.uiMode) }
     }
 
     fun onPinchPause(transform: ManualCameraTransform) {
-        _uiState.update { state ->
-            if (state.mode is ReaderMode.AutoPlay) {
-                resumeToAutoPlaySpeed = state.mode.speed
-            }
-            state.copy(mode = ReaderMode.FreePinchPaused(transform))
-        }
+        modeState = modeState.onPinchPause(transform)
+        _uiState.update { it.copy(mode = modeState.uiMode) }
     }
 
     fun onResumeFromPinch(advanceAfterResume: Boolean) {
-        val savedAutoSpeed = resumeToAutoPlaySpeed
-        resumeToAutoPlaySpeed = null
-
-        _uiState.update { state ->
-            val restoredMode = if (savedAutoSpeed != null) {
-                ReaderMode.AutoPlay(speed = savedAutoSpeed)
-            } else {
-                ReaderMode.Guided
-            }
-            state.copy(mode = restoredMode)
-        }
-
+        modeState = modeState.onResumeFromPinch()
+        _uiState.update { it.copy(mode = modeState.uiMode) }
         if (advanceAfterResume) {
             onAdvanceStep()
         }
     }
-
-    private fun resetAutoPlayProgressIfActive(mode: ReaderMode): ReaderMode =
-        if (mode is ReaderMode.AutoPlay) {
-            mode.copy(progress = 0f, remainingMillis = 0L)
-        } else {
-            mode
-        }
 
     private suspend fun getOrLoadBitmap(pageIndex: Int): ImageBitmap {
         pageBitmapCache[pageIndex]?.let { return it }
@@ -676,20 +653,8 @@ class ReaderViewModel(
         bitmap: ImageBitmap
     ): Pair<List<DetectedPanel>, List<DetectedBubble>> {
         pageDetectionsCache.get(pageIndex)?.let { return it }
-
-        val fp = pageSource.fingerprint
-        if (visionDiskCache != null) {
-            visionDiskCache.read(fp, pageIndex)?.let { diskHit ->
-                pageDetectionsCache.put(pageIndex, diskHit)
-                return diskHit
-            }
-        }
-
-        val result = withContext(Dispatchers.Default) {
-            visionAnalyzer.analyzePage(pageIndex, bitmap)
-        }
+        val result = effectiveVisionAnalyzer.analyzePage(pageIndex, bitmap)
         pageDetectionsCache.put(pageIndex, result)
-        visionDiskCache?.write(fp, pageIndex, result.first, result.second)
         return result
     }
 

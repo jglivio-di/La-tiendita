@@ -76,7 +76,8 @@ data class OrderedBubble(
 
 data class OrderedPageLayout(
     val panels: List<DetectedPanel>,
-    val bubblesByPanel: Map<Int, List<OrderedBubble>>
+    val bubblesByPanel: Map<Int, List<OrderedBubble>>,
+    val rootComponent: PageRootComponent? = null
 )
 
 sealed interface CameraStep {
