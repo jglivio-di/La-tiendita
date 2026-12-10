@@ -78,8 +78,8 @@ object ComicDetectionRefiner {
             val isInnerCaption = panels.any { outer ->
                 outer !== det &&
                     outer.rect.area() > detArea &&
-                    containmentRatio(inner = det.rect, outer = outer.rect) >= 0.80f &&
-                    (detArea / outer.rect.area()) <= 0.35f
+                    containmentRatio(inner = det.rect, outer = outer.rect) >= 0.70f &&
+                    (detArea / outer.rect.area()) <= 0.45f
             }
 
             if (isInnerCaption) {
