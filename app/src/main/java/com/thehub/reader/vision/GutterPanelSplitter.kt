@@ -59,7 +59,7 @@ object GutterPanelSplitter {
         visualProfile: ComicVisualProfile
     ): List<Rect> {
         // Primero intentar corte horizontal (separar filas apiladas como en 0:14 o 0:21)
-        if (r.height >= 0.24f) {
+        if (r.height >= 0.19f) {
             val hCut = findBestHorizontalGutter(bitmap, r, visualProfile)
             if (hCut != null) {
                 val topRect = Rect(r.left, r.top, r.right, hCut.first)
@@ -71,7 +71,7 @@ object GutterPanelSplitter {
         }
 
         // Luego intentar corte vertical (separar paneles lado a lado como en 0:19 o 0:23)
-        if (r.width >= 0.34f) {
+        if (r.width >= 0.28f) {
             val vCut = findBestVerticalGutter(bitmap, r, visualProfile)
             if (vCut != null) {
                 val leftRect = Rect(r.left, r.top, vCut.first, r.bottom)
@@ -115,10 +115,7 @@ object GutterPanelSplitter {
                 val luma = 0.299f * Color.red(c) + 0.587f * Color.green(c) + 0.114f * Color.blue(c)
                 val sat = max(Color.red(c), max(Color.green(c), Color.blue(c))) -
                     min(Color.red(c), min(Color.green(c), Color.blue(c)))
-                val isGutterPixel = when (profile.gutterTheme) {
-                    GutterTheme.DARK_BLEED -> luma <= 32f && sat <= 25
-                    else -> (luma >= 232f && sat <= 24) || (luma <= 24f && sat <= 20)
-                }
+                val isGutterPixel = (luma >= 218f && sat <= 28) || (luma <= 42f && sat <= 28)
                 if (isGutterPixel) uniformCount++
                 lumaSum += luma
                 lumaSqSum += luma * luma
@@ -129,7 +126,7 @@ object GutterPanelSplitter {
             val ratio = uniformCount.toFloat() / totalSamples.coerceAtLeast(1)
             val mean = lumaSum / totalSamples.coerceAtLeast(1)
             val variance = (lumaSqSum / totalSamples.coerceAtLeast(1)) - mean * mean
-            val isGutterCol = ratio >= 0.91f && variance <= 220f
+            val isGutterCol = ratio >= 0.62f
 
             if (isGutterCol) {
                 if (curStart == -1) curStart = x
@@ -184,10 +181,7 @@ object GutterPanelSplitter {
                 val luma = 0.299f * Color.red(c) + 0.587f * Color.green(c) + 0.114f * Color.blue(c)
                 val sat = max(Color.red(c), max(Color.green(c), Color.blue(c))) -
                     min(Color.red(c), min(Color.green(c), Color.blue(c)))
-                val isGutterPixel = when (profile.gutterTheme) {
-                    GutterTheme.DARK_BLEED -> luma <= 32f && sat <= 25
-                    else -> (luma >= 232f && sat <= 24) || (luma <= 24f && sat <= 20)
-                }
+                val isGutterPixel = (luma >= 218f && sat <= 28) || (luma <= 42f && sat <= 28)
                 if (isGutterPixel) uniformCount++
                 lumaSum += luma
                 lumaSqSum += luma * luma
@@ -198,7 +192,7 @@ object GutterPanelSplitter {
             val ratio = uniformCount.toFloat() / totalSamples.coerceAtLeast(1)
             val mean = lumaSum / totalSamples.coerceAtLeast(1)
             val variance = (lumaSqSum / totalSamples.coerceAtLeast(1)) - mean * mean
-            val isGutterRow = ratio >= 0.91f && variance <= 220f
+            val isGutterRow = ratio >= 0.62f
 
             if (isGutterRow) {
                 if (curStart == -1) curStart = y
