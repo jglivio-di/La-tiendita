@@ -70,10 +70,10 @@ class HighResRegionRenderer(context: Context? = null) {
     }
 
     private val rawBytesCacheMaxBytes: Int =
-        (memoryClassMb * 1024 * 1024 / 12).coerceIn(12 * 1024 * 1024, 36 * 1024 * 1024)
+        (memoryClassMb * 1024 * 1024 / 14).coerceIn(10 * 1024 * 1024, 24 * 1024 * 1024)
 
     private val patchCacheMaxBytes: Int =
-        (memoryClassMb * 1024 * 1024 / 10).coerceIn(16 * 1024 * 1024, 48 * 1024 * 1024)
+        (memoryClassMb * 1024 * 1024 / 12).coerceIn(14 * 1024 * 1024, 32 * 1024 * 1024)
 
     private val rawBytesCache = object : LruCache<String, PageMeta>(rawBytesCacheMaxBytes) {
         override fun sizeOf(key: String, value: PageMeta): Int = value.bytes.size
@@ -179,6 +179,10 @@ class HighResRegionRenderer(context: Context? = null) {
         // Región chica (globo de texto en punch-in): muestreo nativo 1:1 para que la tipografía
         // conserve bordes limpios; el costo es bajo porque se decodifica muy poca superficie.
         if (regionW.toLong() * regionH <= NATIVE_SAMPLE_MAX_PIXELS) sample = 1
+        // Tope de memoria: ningún parche supera ~4,5 MP (18 MB) aunque la región sea enorme.
+        while ((regionW / sample).toLong() * (regionH / sample) > MAX_PATCH_PIXELS && sample < 32) {
+            sample *= 2
+        }
 
         val exactRect = Rect(
             left = srcLeft.toFloat() / meta.width,
@@ -253,3 +257,4 @@ class HighResRegionRenderer(context: Context? = null) {
 
 /** Regiones de hasta ~2 MP (p. ej. un globo) se decodifican siempre con inSampleSize = 1. */
 private const val NATIVE_SAMPLE_MAX_PIXELS = 2_000_000L
+private const val MAX_PATCH_PIXELS = 4_500_000L

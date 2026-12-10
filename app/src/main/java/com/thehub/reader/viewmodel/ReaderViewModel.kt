@@ -40,6 +40,8 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import java.util.concurrent.ConcurrentHashMap
 
@@ -118,7 +120,13 @@ class ReaderViewModel(
 
     private val pageDetectionsCache = LruCache<Int, Pair<List<DetectedPanel>, List<DetectedBubble>>>(24)
     private val pageBitmapCache = mutableMapOf<Int, ImageBitmap>()
-    private val webtoonBitmapCache = LruCache<Int, ImageBitmap>(7)
+    // Por bytes (no por cantidad): 7 páginas de 25 MB eran ~175 MB y tumbaban la app por falta de memoria.
+    private val webtoonBitmapCache = object : LruCache<Int, ImageBitmap>(
+        (Runtime.getRuntime().maxMemory() / 6).toInt().coerceIn(24 * 1024 * 1024, 72 * 1024 * 1024)
+    ) {
+        override fun sizeOf(key: Int, value: ImageBitmap): Int = value.width * value.height * 4
+    }
+    private val analysisMutex = Mutex()
     private val pageAspectRatios = ConcurrentHashMap<Int, Float>()
     private val thumbnailCache = LruCache<Int, ImageBitmap>(16)
     private val visualProfileCache = ConcurrentHashMap<String, ComicVisualProfile>()
@@ -465,6 +473,10 @@ class ReaderViewModel(
 
         // Volviendo desde Webtoon a un modo paginado: cargamos la página actual con análisis IA
         if (prevMode == ViewStyleMode.WEBTOON || state.pageBitmap == null) {
+            if (prevMode == ViewStyleMode.WEBTOON) {
+                webtoonPrefetchJob?.cancel()
+                webtoonBitmapCache.evictAll()
+            }
             _uiState.update { it.copy(viewMode = newMode) }
             loadPage(initialPageIndex = state.pageIndex, startAtLastStep = false)
             return
@@ -598,7 +610,8 @@ class ReaderViewModel(
                 _uiState.update {
                     it.copy(isLoadingPage = false, errorMessage = "Sin memoria al cargar la página ${targetPage + 1}")
                 }
-            } catch (e: Exception) {
+            } catch (e: Throwable) {
+                Log.w("TheHub", "No se pudo cargar la página ${targetPage + 1}", e)
                 _uiState.update {
                     it.copy(
                         isLoadingPage = false,
@@ -854,9 +867,45 @@ class ReaderViewModel(
         bitmap: ImageBitmap
     ): Pair<List<DetectedPanel>, List<DetectedBubble>> {
         pageDetectionsCache.get(pageIndex)?.let { return it }
-        val result = effectiveVisionAnalyzer.analyzePage(pageIndex, bitmap)
-        pageDetectionsCache.put(pageIndex, result)
-        return result
+        // Un análisis a la vez: la carga de la página actual y el prefetch ya no duplican la inferencia
+        // (ni sus buffers temporales) sobre la misma página.
+        return analysisMutex.withLock {
+            pageDetectionsCache.get(pageIndex)?.let { return@withLock it }
+            try {
+                val result = effectiveVisionAnalyzer.analyzePage(pageIndex, bitmap)
+                pageDetectionsCache.put(pageIndex, result)
+                result
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: OutOfMemoryError) {
+                trimMemory(aggressive = true, keepPage = pageIndex)
+                Log.w("TheHub", "Sin memoria analizando la página $pageIndex; se muestra completa", e)
+                emptyList<DetectedPanel>() to emptyList<DetectedBubble>()
+            } catch (t: Throwable) {
+                // El análisis es un extra: si falla (modelo, OCR, refinador), la página se lee completa.
+                Log.w("TheHub", "Falló el análisis de la página $pageIndex; se muestra completa", t)
+                emptyList<DetectedPanel>() to emptyList<DetectedBubble>()
+            }
+        }
+    }
+
+    /**
+     * Libera cachés de lo que no se está viendo. Se llama ante OOM y desde onTrimMemory().
+     * [keepPage] conserva el bitmap de la página en pantalla.
+     */
+    fun trimMemory(aggressive: Boolean, keepPage: Int = _uiState.value.pageIndex) {
+        regionRenderer.clear()
+        thumbnailCache.evictAll()
+        if (_uiState.value.viewMode != ViewStyleMode.WEBTOON) webtoonBitmapCache.evictAll()
+        if (aggressive) {
+            pageBitmapCache.keys.filter { it != keepPage }.forEach { pageBitmapCache.remove(it) }
+            if (_uiState.value.viewMode == ViewStyleMode.WEBTOON) webtoonBitmapCache.trimToSize(8 * 1024 * 1024)
+        }
+    }
+
+    /** Mensaje informativo (p. ej. el cierre inesperado de la sesión anterior). */
+    fun onStartupNotice(message: String) {
+        _uiState.update { it.copy(errorMessage = message) }
     }
 
     private fun prefetchNextPage(nextPageIndex: Int) {
@@ -872,6 +921,9 @@ class ReaderViewModel(
                 }
             } catch (e: CancellationException) {
                 throw e
+            } catch (_: OutOfMemoryError) {
+                // El prefetch es opcional: ante falta de memoria se suelta lo que no se usa.
+                trimMemory(aggressive = true)
             } catch (_: Exception) {
                 // El prefetch es opcional
             }

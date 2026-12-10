@@ -1,7 +1,9 @@
 package com.thehub.reader
 
+import android.content.ComponentCallbacks2
 import android.content.Context
 import android.content.Intent
+import android.content.res.Configuration
 import android.graphics.Color as AndroidColor
 import android.net.Uri
 import android.os.Bundle
@@ -13,6 +15,8 @@ import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.Crossfade
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.ui.platform.LocalContext
@@ -40,6 +44,8 @@ import com.thehub.reader.vision.MlKitBubbleOcrEngine
 import com.thehub.reader.vision.TfliteComicObjectDetector
 import com.thehub.reader.vision.VisionDiskCache
 import com.thehub.reader.vision.YoloV4BubbleDetector
+import java.io.File
+import java.util.Date
 
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -48,6 +54,8 @@ class MainActivity : ComponentActivity() {
             navigationBarStyle = SystemBarStyle.dark(AndroidColor.TRANSPARENT)
         )
         super.onCreate(savedInstanceState)
+        installCrashRecorder()
+        val crashFile = File(filesDir, CRASH_FILE_NAME)
 
         setContent {
             val context = LocalContext.current
@@ -119,6 +127,34 @@ class MainActivity : ComponentActivity() {
 
             val state by viewModel.uiState.collectAsState()
 
+            // Si la sesión anterior terminó en un cierre inesperado, se muestra la causa (primeras líneas).
+            LaunchedEffect(Unit) {
+                val report = runCatching { if (crashFile.exists()) crashFile.readText() else null }.getOrNull()
+                runCatching { crashFile.delete() }
+                if (!report.isNullOrBlank()) {
+                    val brief = report.lineSequence().drop(2).filter { it.isNotBlank() }.take(4).joinToString("\n")
+                    viewModel.onStartupNotice("La sesión anterior se cerró de forma inesperada:\n$brief")
+                }
+            }
+
+            // Ante presión de memoria del sistema se sueltan cachés en vez de esperar a que lmkd mate la app.
+            DisposableEffect(context) {
+                val callbacks = object : ComponentCallbacks2 {
+                    override fun onTrimMemory(level: Int) {
+                        if (level >= ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW) {
+                            viewModel.trimMemory(aggressive = level >= ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL)
+                        }
+                    }
+                    override fun onConfigurationChanged(newConfig: Configuration) = Unit
+                    @Deprecated("Reemplazado por onTrimMemory")
+                    override fun onLowMemory() {
+                        viewModel.trimMemory(aggressive = true)
+                    }
+                }
+                appContext.registerComponentCallbacks(callbacks)
+                onDispose { appContext.unregisterComponentCallbacks(callbacks) }
+            }
+
             LaTienditaTheme {
                 Crossfade(targetState = state.activeScreen, label = "rootScreen") { screen ->
                     when (screen) {
@@ -185,6 +221,19 @@ private const val BUBBLE_MODEL_ASSET = "bubble_detector.tflite"
 private const val BUBBLE_V2_MODEL_ASSET = "bubble_detector_v2.tflite"
 private const val SEENEva_BUBBLE_MODEL_ASSET = "yolo_seeneva.tflite"
 private const val LOG_TAG = "TheHub"
+private const val CRASH_FILE_NAME = "last_crash.txt"
+
+/** Guarda la traza de cualquier excepción no capturada y deja que Android cierre la app como siempre. */
+private fun MainActivity.installCrashRecorder() {
+    val previous = Thread.getDefaultUncaughtExceptionHandler()
+    val target = File(filesDir, CRASH_FILE_NAME)
+    Thread.setDefaultUncaughtExceptionHandler { thread, error ->
+        runCatching {
+            target.writeText("${Date()}\n${thread.name}\n${Log.getStackTraceString(error)}".take(6000))
+        }
+        previous?.uncaughtException(thread, error)
+    }
+}
 
 private data class DetectorBundle(
     val detector: ComicObjectDetector,

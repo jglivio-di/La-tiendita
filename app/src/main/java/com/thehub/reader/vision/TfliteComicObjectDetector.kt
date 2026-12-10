@@ -67,7 +67,8 @@ class TfliteComicObjectDetector(
         val numClasses: Int,
         val numCandidates: Int,
         val outDim1: Int,
-        val outDim2: Int
+        val outDim2: Int,
+        val endToEnd: Boolean
     )
 
     private val interpreter: Interpreter
@@ -80,6 +81,8 @@ class TfliteComicObjectDetector(
     private val numCandidates: Int
     private val outDim1: Int
     private val outDim2: Int
+    /** YOLO26 / YOLOv10 exportado sin NMS: filas [x1, y1, x2, y2, score, clase] ya filtradas por el modelo. */
+    private val endToEnd: Boolean
     private val inputBuffer: ByteBuffer
     private val mutex = Mutex()
 
@@ -102,6 +105,7 @@ class TfliteComicObjectDetector(
         numCandidates = info.numCandidates
         outDim1 = info.outDim1
         outDim2 = info.outDim2
+        endToEnd = info.endToEnd
 
         val bytesPerChannel = if (inputType == DataType.FLOAT32) 4 else 1
         inputBuffer = ByteBuffer
@@ -164,6 +168,19 @@ class TfliteComicObjectDetector(
 
         val d1 = outShape[1]
         val d2 = outShape[2]
+        val h0 = if (isNhwc) inShape[1] else inShape[2]
+        val w0 = if (isNhwc) inShape[2] else inShape[3]
+        // End-to-end (YOLO26 / YOLOv10): [1, maxDet, 6] con maxDet <= 1000. Los exports clásicos
+        // tienen N >= 2100 candidatos, así que no se confunden.
+        if (d2 == 6 && d1 in 7..1000) {
+            Log.i(TAG, "salida end-to-end detectada [1,$d1,6]: se decodifica como xyxy+score+clase")
+            return ModelInfo(
+                inputW = w0, inputH = h0, inputType = type,
+                inputChannelsFirst = isNchw, channelsFirst = false,
+                numClasses = labels.size, numCandidates = d1,
+                outDim1 = d1, outDim2 = d2, endToEnd = true
+            )
+        }
         val expectedChannels = 4 + labels.size
         val chFirst = when {
             d1 == expectedChannels && d2 != expectedChannels -> true
@@ -188,7 +205,8 @@ class TfliteComicObjectDetector(
             numClasses = classes,
             numCandidates = if (chFirst) d2 else d1,
             outDim1 = d1,
-            outDim2 = d2
+            outDim2 = d2,
+            endToEnd = false
         )
     }
 
@@ -298,6 +316,8 @@ class TfliteComicObjectDetector(
         srcW: Int,
         srcH: Int
     ): List<RawObjectDetection> {
+        if (endToEnd) return decodeEndToEnd(raw, lb, srcW, srcH)
+
         fun value(channel: Int, i: Int): Float =
             if (channelsFirst) raw[channel][i] else raw[i][channel]
 
@@ -347,6 +367,51 @@ class TfliteComicObjectDetector(
                 confidence = d.score,
                 normalizedBox = d.box
             )
+        }
+    }
+
+    private var e2eLogged = false
+
+    private fun decodeEndToEnd(
+        raw: Array<FloatArray>,
+        lb: Letterbox,
+        srcW: Int,
+        srcH: Int
+    ): List<RawObjectDetection> {
+        var maxCoord = 0f
+        val rows = ArrayList<FloatArray>()
+        for (i in 0 until numCandidates) {
+            val r = raw[i]
+            if (r.size >= 6 && r[4] >= scoreThreshold) {
+                rows.add(r)
+                maxCoord = max(maxCoord, max(max(r[0], r[1]), max(r[2], r[3])))
+            }
+        }
+        if (rows.isEmpty()) return emptyList()
+        if (!e2eLogged) {
+            e2eLogged = true
+            val hist = rows.groupingBy { it[5].roundToInt() }.eachCount()
+            // Si "panel" y "text" salen invertidos, se ve acá (tag TfliteDetector).
+            Log.i(TAG, "end-to-end: histograma de clases (id=cantidad) $hist, coordenadas ${if (maxCoord <= 1.5f) "normalizadas" else "en píxeles"}")
+        }
+        val normalized = maxCoord <= 1.5f
+        val sx = if (normalized) inputW.toFloat() else 1f
+        val sy = if (normalized) inputH.toFloat() else 1f
+        val scored = rows.mapNotNull { r ->
+            val classId = r[5].roundToInt().coerceIn(0, labels.size - 1)
+            val x1 = min(r[0], r[2]) * sx
+            val x2 = max(r[0], r[2]) * sx
+            val y1 = min(r[1], r[3]) * sy
+            val y2 = max(r[1], r[3]) * sy
+            val left = ((x1 - lb.padX) / lb.scale / srcW).coerceIn(0f, 1f)
+            val right = ((x2 - lb.padX) / lb.scale / srcW).coerceIn(0f, 1f)
+            val top = ((y1 - lb.padY) / lb.scale / srcH).coerceIn(0f, 1f)
+            val bottom = ((y2 - lb.padY) / lb.scale / srcH).coerceIn(0f, 1f)
+            if (right - left <= 0.005f || bottom - top <= 0.005f) null
+            else Scored(classId, r[4], Rect(left, top, right, bottom))
+        }
+        return nms(scored).map { d ->
+            RawObjectDetection(label = labels[d.classId], confidence = d.score, normalizedBox = d.box)
         }
     }
 

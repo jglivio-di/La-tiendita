@@ -84,3 +84,16 @@ Contrato: entrada `[1,H,W,3]`; una salida `[1,4+C,N]` o `[1,N,4+C]`; clases en e
 - `LocalPageVisionAnalyzer.refineDetections` usa `ComicDetectionRefiner` y `SilentPanelBubbleRescuer` (con respaldo a las detecciones originales si fallan).
 - `ReadingOrderSorter`: globos por IoA (>= 60% = pertenencia) y degradación a página completa en composiciones conflictivas.
 - Tests: `ReadingOrderSorterTest` (JVM pura) y `ComicDetectionRefinerTest` (Robolectric por `RectF`). Se ejecutan con `./gradlew testDebugUnitTest`.
+
+
+## Estabilidad y memoria (v6.3)
+- **Cierres a mitad de lectura:** causa más probable, presión de memoria (páginas de hasta 3000 px, caché Webtoon de 7 páginas sin tope en bytes, prefetch que no capturaba `OutOfMemoryError`).
+  - Lado máximo de la página base según el heap (1800/2200/2600 px); el detalle lo aporta el render HD por regiones.
+  - Caché Webtoon limitada por bytes y liberada al salir de ese modo; parches HD limitados a ~4,5 MP y a 24–32 MB de caché.
+  - Un solo análisis de visión a la vez (la página actual y el prefetch ya no duplican la inferencia); si el análisis falla la página se lee completa en vez de cerrar la app.
+  - `onTrimMemory` suelta cachés ante presión del sistema; `largeHeap` activado.
+  - Si aun así hay un cierre, la traza se guarda y se muestra en el próximo arranque (`last_crash.txt`).
+- **`manga-panel-detector-yolo26n.tflite`:** su salida es end-to-end `[1,300,6]`; antes se decodificaba como `[1,N,4+C]` y generaba cajas erróneas. Ahora hay decodificador propio.
+- **Micro-paneo continuo:** el deslizamiento es un cambio de objetivo de cámara (sin salto al pasar de paso) y el parche HD se pide a la resolución real mostrada (hasta 4,5x).
+- **Splitter de calles ~4x más rápido** (paso por columnas/filas según ancho mínimo de calle).
+- Eliminado el asset duplicado `manga-panel-detector-yolo26n.tflite#U00e7` (2,8 MB).

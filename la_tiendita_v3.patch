@@ -1,0 +1,162 @@
+diff -ruN -x '*.tflite' La-tiendita-main-v2/README.md tienda3/README.md
+--- La-tiendita-main-v2/README.md	2026-12-02 00:04:47.974439643 +0000
++++ tienda3/README.md	2026-12-02 00:11:57.946726036 +0000
+@@ -21,6 +21,6 @@
+ 3. Esperá la sincronización de Gradle y ejecutá **Run (`app`)** en tu teléfono Android.
+ 
+ ## Siguiente paso para producción
+-Poné un modelo YOLOv8/YOLO11 exportado a TFLite (`yolo export model=best.pt format=tflite imgsz=640`, float32) en `app/src/main/assets/comic_detector.tflite`. `TfliteComicObjectDetector` lo carga solo; si falta o no cumple el contrato, la app vuelve al detector heurístico y lo avisa en logcat (tags `TheHub` y `TfliteDetector`, que también imprime las shapes reales del modelo).
++Poné los modelos YOLOv8/YOLO11 exportados a TFLite (float32 o float16, `imgsz=640`, sin NMS) en `app/src/main/assets/`: `panel_detector.tflite` (clase `panel`) y `bubble_detector.tflite` (clase `bubble`). `MainActivity.buildDetector` los carga solos; lo que falte lo cubre el detector heurístico solo para esa etiqueta, y logcat (tags `TheHub` y `TfliteDetector`) dice qué quedó activo. Entrada admitida `[1,H,W,3]` o `[1,3,H,W]`; salida `[1,4+C,N]` o `[1,N,4+C]`. Revisá la licencia de los modelos antes de distribuir.
+ 
+ Contrato: entrada `[1,H,W,3]`; una salida `[1,4+C,N]` o `[1,N,4+C]`; clases en el orden de `labels` (por defecto `panel`, `bubble`). Revisá la licencia del modelo antes de distribuirlo.
+diff -ruN -x '*.tflite' La-tiendita-main-v2/app/src/main/assets/PONER_MODELO_AQUI.txt tienda3/app/src/main/assets/PONER_MODELO_AQUI.txt
+--- La-tiendita-main-v2/app/src/main/assets/PONER_MODELO_AQUI.txt	2026-12-02 00:04:47.975026726 +0000
++++ tienda3/app/src/main/assets/PONER_MODELO_AQUI.txt	2026-12-02 00:11:57.940308264 +0000
+@@ -1 +1 @@
+-Poné acá tu modelo YOLOv8/11 exportado a tflite como: comic_detector.tflite (ver README).
++Modelos en esta carpeta: panel_detector.tflite (1 clase: panel) y bubble_detector.tflite (1 clase: bubble). Lo que falte lo cubre el detector heuristico (ver MainActivity.buildDetector).
+diff -ruN -x '*.tflite' La-tiendita-main-v2/app/src/main/java/com/thehub/reader/vision/LocalPageVisionAnalyzer.kt tienda3/app/src/main/java/com/thehub/reader/vision/LocalPageVisionAnalyzer.kt
+--- La-tiendita-main-v2/app/src/main/java/com/thehub/reader/vision/LocalPageVisionAnalyzer.kt	2026-12-02 00:05:04.887090654 +0000
++++ tienda3/app/src/main/java/com/thehub/reader/vision/LocalPageVisionAnalyzer.kt	2026-12-02 00:11:57.940075919 +0000
+@@ -33,6 +33,8 @@
+     suspend fun recognizeText(croppedBubble: Bitmap): String?
+ }
+ 
++private const val OCR_PAD = 0.04f
++
+ class LocalPageVisionAnalyzer(
+     private val detector: ComicObjectDetector,
+     private val ocrEngine: BubbleOcrEngine? = null,
+@@ -104,21 +106,31 @@
+         return panels to bubbles
+     }
+ 
++    /** Ruido típico del OCR (un punto, un guion, símbolos sueltos) no cuenta como texto. */
++    private fun hasMeaningfulGlyph(text: String): Boolean = text.any { it.isLetterOrDigit() }
++
+     private suspend fun extractBubbleText(
+         bitmap: Bitmap,
+         normalizedBox: Rect
+     ): String? {
+         val engine = ocrEngine ?: return null
+-        val left = (normalizedBox.left * bitmap.width).toInt().coerceIn(0, bitmap.width - 1)
+-        val top = (normalizedBox.top * bitmap.height).toInt().coerceIn(0, bitmap.height - 1)
+-        val width = (normalizedBox.width * bitmap.width).toInt().coerceIn(1, bitmap.width - left)
+-        val height = (normalizedBox.height * bitmap.height).toInt().coerceIn(1, bitmap.height - top)
++        // Margen del 4%: una caja ajustada puede cortar el borde de letras y signos.
++        val padX = normalizedBox.width * OCR_PAD
++        val padY = normalizedBox.height * OCR_PAD
++        val l = ((normalizedBox.left - padX) * bitmap.width).toInt().coerceIn(0, bitmap.width - 1)
++        val t = ((normalizedBox.top - padY) * bitmap.height).toInt().coerceIn(0, bitmap.height - 1)
++        val r = ((normalizedBox.right + padX) * bitmap.width).toInt().coerceIn(l + 1, bitmap.width)
++        val b = ((normalizedBox.bottom + padY) * bitmap.height).toInt().coerceIn(t + 1, bitmap.height)
++        val left = l
++        val top = t
++        val width = r - l
++        val height = b - t
+ 
+         if (width < 8 || height < 8) return null
+ 
+         val crop = Bitmap.createBitmap(bitmap, left, top, width, height)
+         return try {
+-            engine.recognizeText(crop)?.trim()?.takeIf { it.isNotEmpty() }
++            engine.recognizeText(crop)?.trim()?.takeIf { hasMeaningfulGlyph(it) }
+         } catch (e: CancellationException) {
+             throw e
+         } catch (e: Exception) {
+diff -ruN -x '*.tflite' La-tiendita-main-v2/app/src/main/java/com/thehub/reader/vision/ReadingOrderSorter.kt tienda3/app/src/main/java/com/thehub/reader/vision/ReadingOrderSorter.kt
+--- La-tiendita-main-v2/app/src/main/java/com/thehub/reader/vision/ReadingOrderSorter.kt	2026-12-02 00:05:27.013420947 +0000
++++ tienda3/app/src/main/java/com/thehub/reader/vision/ReadingOrderSorter.kt	2026-12-02 00:11:57.940217439 +0000
+@@ -232,7 +232,7 @@
+         val center = bubble.bounds.center
+ 
+         // 1) Viñetas que contienen el centro del globo; si hay varias, la más chica (la más específica)
+-        panels.filter { it.bounds.contains(center) }
++        panels.filter { containsPoint(it, center) }
+             .minByOrNull { it.bounds.width * it.bounds.height }
+             ?.let { return it }
+ 
+@@ -247,6 +247,14 @@
+         return panels.minByOrNull { distanceToRect(center, it.bounds) }
+     }
+ 
++    /** Polígono real si la viñeta no es un rectángulo (más de 4 puntos); si no, su recuadro. */
++    private fun containsPoint(panel: DetectedPanel, p: Offset): Boolean =
++        if (panel.polygon.size > 4) {
++            BubbleSplitter.isPointInPolygon(p.x, p.y, panel.polygon)
++        } else {
++            panel.bounds.contains(p)
++        }
++
+     private fun distanceToRect(point: Offset, rect: Rect): Float {
+         val dx = max(max(rect.left - point.x, 0f), point.x - rect.right)
+         val dy = max(max(rect.top - point.y, 0f), point.y - rect.bottom)
+diff -ruN -x '*.tflite' La-tiendita-main-v2/app/src/main/java/com/thehub/reader/vision/TfliteComicObjectDetector.kt tienda3/app/src/main/java/com/thehub/reader/vision/TfliteComicObjectDetector.kt
+--- La-tiendita-main-v2/app/src/main/java/com/thehub/reader/vision/TfliteComicObjectDetector.kt	2026-12-02 00:05:27.012846248 +0000
++++ tienda3/app/src/main/java/com/thehub/reader/vision/TfliteComicObjectDetector.kt	2026-12-02 00:11:57.939493938 +0000
+@@ -8,6 +8,10 @@
+ import android.graphics.RectF
+ import android.util.Log
+ import androidx.compose.ui.geometry.Rect
++import kotlinx.coroutines.CoroutineScope
++import kotlinx.coroutines.Dispatchers
++import kotlinx.coroutines.SupervisorJob
++import kotlinx.coroutines.launch
+ import kotlinx.coroutines.sync.Mutex
+ import kotlinx.coroutines.sync.withLock
+ import org.tensorflow.lite.DataType
+@@ -18,6 +22,7 @@
+ import java.nio.ByteOrder
+ import java.nio.MappedByteBuffer
+ import java.nio.channels.FileChannel
++import java.util.concurrent.atomic.AtomicBoolean
+ import kotlin.math.max
+ import kotlin.math.min
+ import kotlin.math.roundToInt
+@@ -114,6 +119,12 @@
+     private val letterboxCanvas = Canvas(letterboxBitmap)
+     private val letterboxPaint = Paint(Paint.FILTER_BITMAP_FLAG)
+ 
++    // Cierre seguro: close() marca el detector como cerrado y libera el modelo en cuanto
++    // termine la inferencia en curso (si la hay). Nunca se libera con una inferencia activa.
++    private val closed = AtomicBoolean(false)
++    private val released = AtomicBoolean(false)
++    private val cleanupScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
++
+     /** Se decide en la primera detección: los modelos no mezclan 0..1 con píxeles. */
+     @Volatile private var coordsNormalized: Boolean? = null
+ 
+@@ -182,20 +193,30 @@
+ 
+     override suspend fun detectObjects(bitmap: Bitmap): List<RawObjectDetection> =
+         mutex.withLock {
++            if (closed.get()) return@withLock emptyList<RawObjectDetection>()
+             val lb = fillInputBuffer(bitmap)
+             interpreter.run(inputBuffer, output)
+             decode(output[0], lb, bitmap.width, bitmap.height)
+         }
+ 
+     override fun close() {
+-        // Si hay una inferencia en curso no se cierra a la fuerza (podría crashear en nativo).
++        if (!closed.compareAndSet(false, true)) return
+         if (mutex.tryLock()) {
+             try {
+-                interpreter.close()
+-                letterboxBitmap.recycle()
++                release()
+             } finally {
+                 mutex.unlock()
+             }
++        } else {
++            // Hay una inferencia en curso: se libera apenas suelte el lock.
++            cleanupScope.launch { mutex.withLock { release() } }
++        }
++    }
++
++    private fun release() {
++        if (released.compareAndSet(false, true)) {
++            interpreter.close()
++            letterboxBitmap.recycle()
+         }
+     }
+ 

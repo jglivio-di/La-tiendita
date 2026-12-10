@@ -157,7 +157,19 @@ class CbzComicPageSource private constructor(
     }
 
     companion object {
-        private const val MAX_SIDE_PX = 3000
+        /**
+         * Lado máximo de la página base. Una página de 3000 px ocupa ~25 MB; con 3 páginas en caché más
+         * parches HD y texturas de GPU eso agota el heap en equipos de 192-256 MB. El detalle fino lo da
+         * HighResRegionRenderer (decodifica la región 1:1), así que la base puede ser más liviana.
+         */
+        private val MAX_SIDE_PX: Int by lazy {
+            val heapMb = (Runtime.getRuntime().maxMemory() / (1024 * 1024)).toInt()
+            when {
+                heapMb <= 192 -> 1800
+                heapMb <= 320 -> 2200
+                else -> 2600
+            }
+        }
         private val IMAGE_EXT = listOf(".jpg", ".jpeg", ".png", ".webp")
         internal val liveFiles = mutableSetOf<String>()
 
@@ -660,7 +672,7 @@ class PdfComicPageSource(
     private val lock = Any()
 
     override suspend fun loadPageBitmap(pageIndex: Int): ImageBitmap =
-        renderPageScaled(pageIndex, maxSidePx = 2200)
+        renderPageScaled(pageIndex, maxSidePx = 2000)
 
     override suspend fun loadThumbnailBitmap(pageIndex: Int, maxSidePx: Int): ImageBitmap? =
         runCatching { renderPageScaled(pageIndex, maxSidePx) }.getOrNull()

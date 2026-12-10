@@ -1,8 +1,12 @@
-Modelos TFLite soportados en app/src/main/assets/ (Ensemble con fusión WBF + NMS sin duplicar pasos):
-- Viñetas (cómic/general): panel_detector.tflite  (1 clase: panel)
-- Viñetas (especialista manga): manga-panel-detector-yolo26n.tflite  (1 clase: panel)
-- Globos (general): bubble_detector.tflite  (1 clase: bubble)
-- Globos (YOLOv4 Seeneva): yolo_seeneva.tflite  (1 clase: bubble)
+Modelos TFLite soportados en app/src/main/assets/ (todos los presentes se cargan y fusionan):
+- panel_detector.tflite                    [1,5,8400]  1 clase (panel)
+- bubble_detector.tflite                   [1,5,8400]  1 clase (bubble)
+- bubble_detector_v2.tflite                opcional, 1 clase (bubble)
+- manga-panel-detector-yolo26n.tflite      [1,300,6]   end-to-end (x1,y1,x2,y2,score,clase), sin NMS
+- yolo_seeneva.tflite                      opcional, YOLOv4 de globos
 
-Todos los modelos presentes en esta carpeta se cargan y fusionan automáticamente (ver MainActivity.buildDetectorBundle).
-Si falta toda una categoría (viñetas o globos), se cubre con HeuristicComicObjectDetector.
+Contrato: entrada [1,H,W,3] o [1,3,H,W] (float32 o uint8); salida float32 con UNA de estas formas:
+[1,4+C,N], [1,N,4+C] o end-to-end [1,<=1000,6]. Modelos INT8 con salida cuantizada no se soportan: exportar con salida float32.
+Logcat (tag TfliteDetector) informa la forma detectada y, en end-to-end, el histograma de ids de clase:
+verificar que el id de "panel" sea el 0 (si saliera invertido, intercambiar las etiquetas en MainActivity).
+Revisá la licencia de cada modelo antes de distribuir.

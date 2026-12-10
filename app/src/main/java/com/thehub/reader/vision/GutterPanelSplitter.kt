@@ -103,11 +103,10 @@ object GutterPanelSplitter {
         var bestEnd = -1
         var curStart = -1
 
-        for (x in xStart..xEnd) {
+        val colStride = max(1, max(3, (bw * 0.0045f).toInt()) / 2)
+        for (x in xStart..xEnd step colStride) {
             var uniformCount = 0
             var totalSamples = 0
-            var lumaSum = 0f
-            var lumaSqSum = 0f
 
             var y = yStart
             while (y < yEnd) {
@@ -117,15 +116,11 @@ object GutterPanelSplitter {
                     min(Color.red(c), min(Color.green(c), Color.blue(c)))
                 val isGutterPixel = (luma >= 218f && sat <= 28) || (luma <= 42f && sat <= 28)
                 if (isGutterPixel) uniformCount++
-                lumaSum += luma
-                lumaSqSum += luma * luma
                 totalSamples++
                 y += stepY
             }
 
             val ratio = uniformCount.toFloat() / totalSamples.coerceAtLeast(1)
-            val mean = lumaSum / totalSamples.coerceAtLeast(1)
-            val variance = (lumaSqSum / totalSamples.coerceAtLeast(1)) - mean * mean
             val isGutterCol = ratio >= 0.62f
 
             if (isGutterCol) {
@@ -169,11 +164,10 @@ object GutterPanelSplitter {
         var bestEnd = -1
         var curStart = -1
 
-        for (y in yStart..yEnd) {
+        val rowStride = max(1, max(3, (bh * 0.0045f).toInt()) / 2)
+        for (y in yStart..yEnd step rowStride) {
             var uniformCount = 0
             var totalSamples = 0
-            var lumaSum = 0f
-            var lumaSqSum = 0f
 
             var x = xStart
             while (x < xEnd) {
@@ -183,15 +177,11 @@ object GutterPanelSplitter {
                     min(Color.red(c), min(Color.green(c), Color.blue(c)))
                 val isGutterPixel = (luma >= 218f && sat <= 28) || (luma <= 42f && sat <= 28)
                 if (isGutterPixel) uniformCount++
-                lumaSum += luma
-                lumaSqSum += luma * luma
                 totalSamples++
                 x += stepX
             }
 
             val ratio = uniformCount.toFloat() / totalSamples.coerceAtLeast(1)
-            val mean = lumaSum / totalSamples.coerceAtLeast(1)
-            val variance = (lumaSqSum / totalSamples.coerceAtLeast(1)) - mean * mean
             val isGutterRow = ratio >= 0.62f
 
             if (isGutterRow) {

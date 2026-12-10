@@ -329,16 +329,24 @@ fun ComicReaderCanvas(
             rtl = state.direction == ReadingDirection.RTL
         )
     }
-    val microProgress = remember { Animatable(0f) }
+    // El deslizamiento es un cambio de OBJETIVO de la cámara (inicio -> fin) y no un desplazamiento
+    // aparte: así, al pasar al paso siguiente, la cámara sale desde donde está sin saltos.
+    var microStartedFor by remember { mutableStateOf<MicroPan?>(null) }
     LaunchedEffect(microPan, state.pageIndex) {
-        microProgress.snapTo(0f)
+        microStartedFor = null
         val mp = microPan ?: return@LaunchedEffect
         delay(520) // deja que la cámara llegue al encuadre de entrada
-        microProgress.animateTo(1f, tween(mp.durationMs, easing = FastOutSlowInEasing))
+        microStartedFor = mp
     }
+    val microActive = microPan != null && microStartedFor === microPan
     val guidedScale = microPan?.scale ?: baseGuidedScale
-    val guidedOffset = microPan?.startOffset ?: baseGuidedOffset
-    val microDelta = if (microPan != null) microPan.endOffset - microPan.startOffset else Offset.Zero
+    val guidedOffset = if (microPan == null) {
+        baseGuidedOffset
+    } else if (microActive) {
+        microPan.endOffset
+    } else {
+        microPan.startOffset
+    }
 
     val rawTargetScale = if (isPausedByPinch) manualScale else guidedScale
     val rawTargetOffset = if (isPausedByPinch) manualPan else guidedOffset
@@ -354,6 +362,8 @@ fun ComicReaderCanvas(
     val offsetSpec: AnimationSpec<Offset> =
         if (state.reduceMotion || isPausedByPinch) {
             snap()
+        } else if (microActive && microPan != null) {
+            tween(durationMillis = microPan.durationMs, easing = FastOutSlowInEasing)
         } else {
             spring(dampingRatio = 0.86f, stiffness = Spring.StiffnessMediumLow)
         }
@@ -426,7 +436,12 @@ fun ComicReaderCanvas(
             when (val step = state.currentStep) {
                 CameraStep.FullPage -> latestRequestHd(null, screenW, screenH, 0L)
                 is CameraStep.PanelFocus -> {
-                    latestRequestHd(step.normalizedBounds, screenW, screenH, 0L)
+                    // Tamaño real en pantalla = tamaño de la viñeta * zoom de la cámara (el micro-paneo
+                    // llega a 4,5x): se pide esa resolución para que no se vea blanda.
+                    val shown = step.normalizedBounds.toContainerRect(imageRect)
+                    val wantW = (shown.width * guidedScale).roundToInt().coerceAtLeast(screenW)
+                    val wantH = (shown.height * guidedScale).roundToInt().coerceAtLeast(screenH)
+                    latestRequestHd(step.normalizedBounds, wantW, wantH, 0L)
                 }
                 is CameraStep.BubbleZoom -> {
                     val parentPanelBounds = state.steps
@@ -570,9 +585,8 @@ fun ComicReaderCanvas(
                 val activeOffset = if (isPausedByPinch) manualPan else animatedOffsetState.value
                 scaleX = activeScale
                 scaleY = activeScale
-                val micro = if (isPausedByPinch) 0f else microProgress.value
-                translationX = activeOffset.x + microDelta.x * micro
-                translationY = activeOffset.y + microDelta.y * micro
+                translationX = activeOffset.x
+                translationY = activeOffset.y
             }
     ) {
         ComicPageWithBubbleContour(
