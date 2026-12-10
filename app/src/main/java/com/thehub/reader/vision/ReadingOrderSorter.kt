@@ -79,8 +79,9 @@ object ReadingOrderSorter {
             ComicPageFormat.DOUBLE_SPREAD -> pageAspectRatio >= 1.18f
             ComicPageFormat.STANDARD_PAGE -> pageAspectRatio >= 1.28f
         }
-        // Composición conflictiva (splash con sub-viñetas encimadas): se degrada a página completa
-        val sanePanels = if (isConflictingLayout(rawPanels)) emptyList() else rawPanels
+        // Composición conflictiva (caja de página completa con sub-viñetas adentro): se descarta solo
+        // el contenedor; las sub-viñetas reales se conservan (antes se perdían todas)
+        val sanePanels = dropConflictingContainers(rawPanels)
         val basePanels = if (sanePanels.isEmpty() && rawBubbles.isNotEmpty()) {
             listOf(fullPagePanel())
         } else {
@@ -437,7 +438,19 @@ object ReadingOrderSorter {
         return panels.minByOrNull { distanceToRect(bubble.bounds.center, it.bounds) }
     }
 
-    /** Una "viñeta" que cubre >85% de la página y contiene >= 3 sub-viñetas: composición incoherente. */
+    /** Quita las cajas que cubren >85% de la página y contienen >= 3 sub-viñetas (contenedor erróneo). */
+    private fun dropConflictingContainers(panels: List<DetectedPanel>): List<DetectedPanel> {
+        if (panels.size < 4) return panels
+        val containers = panels.filter { big ->
+            big.bounds.width * big.bounds.height > 0.85f &&
+                panels.count {
+                    it !== big && big.bounds.contains(it.bounds.center) &&
+                        it.bounds.width * it.bounds.height < 0.5f
+                } >= 3
+        }
+        return if (containers.isEmpty()) panels else panels.filterNot { p -> containers.any { it === p } }
+    }
+
     private fun isConflictingLayout(panels: List<DetectedPanel>): Boolean {
         if (panels.size < 4) return false
         return panels

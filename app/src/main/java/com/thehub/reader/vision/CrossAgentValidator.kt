@@ -90,9 +90,13 @@ object CrossAgentValidator {
             val r = cand.panel.bounds
             val duplicate = kept.any { existing ->
                 val er = existing.panel.bounds
+                // Contención solo cuenta como duplicado si los tamaños son comparables: una viñeta chica
+                // (inset, tira angosta) dentro de una grande es otra viñeta, no un duplicado.
+                val areaA = r.width * r.height
+                val areaB = er.width * er.height
+                val sizeRatio = minOf(areaA, areaB) / maxOf(areaA, areaB).coerceAtLeast(1e-6f)
                 iou(r, er) >= 0.45f ||
-                    containment(r, er) >= 0.76f ||
-                    containment(er, r) >= 0.76f
+                    ((containment(r, er) >= 0.76f || containment(er, r) >= 0.76f) && sizeRatio >= 0.40f)
             }
             if (!duplicate) kept.add(cand)
         }
@@ -116,7 +120,7 @@ object CrossAgentValidator {
             if (isHeaderNoise) return@filter false
 
             // Permitir paneles silenciosos legítimos (como los primeros planos sin texto)
-            sp.confidence >= 0.46f && area >= 0.045f
+            sp.confidence >= 0.38f && area >= 0.015f
         }
     }
 

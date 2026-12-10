@@ -46,7 +46,7 @@ class ReadingOrderSorterTest {
     }
 
     @Test
-    fun `composicion conflictiva se degrada a pagina completa con sus globos`() {
+    fun `composicion conflictiva descarta solo el contenedor y conserva las sub-viñetas`() {
         val panels = listOf(
             panel(1, 0.0f, 0.0f, 1.0f, 1.0f),
             panel(2, 0.1f, 0.1f, 0.3f, 0.3f),
@@ -54,8 +54,9 @@ class ReadingOrderSorterTest {
             panel(4, 0.7f, 0.1f, 0.9f, 0.3f)
         )
         val layout = ReadingOrderSorter.sortPage(panels, listOf(bubble(1, 0.1f, 0.5f, 0.4f, 0.6f)), ReadingDirection.LTR)
-        assertEquals(1, layout.panels.size)
-        assertEquals(ReadingOrderSorter.FULL_PAGE_PANEL_ID, layout.panels.first().id)
-        assertEquals(1, layout.bubblesByPanel[ReadingOrderSorter.FULL_PAGE_PANEL_ID].orEmpty().size)
+        assertEquals(3, layout.panels.size)
+        assertTrue(layout.panels.none { it.bounds.width * it.bounds.height > 0.85f })
+        // el globo no se pierde: va a la viñeta más cercana
+        assertEquals(1, layout.bubblesByPanel.values.sumOf { it.size })
     }
 }

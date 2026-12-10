@@ -79,6 +79,7 @@ class EnsembleComicObjectDetector(
         private var sumBottom = first.box.bottom * sumWeight
         private var maxProposerConfidence = if (first.role == AgentRole.PROPOSER) first.rawConfidence else 0f
         private var maxRawConfidence = first.rawConfidence
+        val bestRawConfidence: Float get() = maxRawConfidence
 
         var fusedBox: Rect = first.box
             private set
@@ -244,13 +245,17 @@ class EnsembleComicObjectDetector(
             }
             if (bestCluster != null) {
                 bestCluster.add(det)
-            } else if (det.role == AgentRole.PROPOSER || proposersForLabel == 0) {
+            } else if (det.role == AgentRole.PROPOSER || proposersForLabel == 0 ||
+                det.rawConfidence >= SOLO_CORROBORATOR_MIN_CONFIDENCE
+            ) {
                 clusters.add(FusionCluster(det))
             }
         }
 
         return clusters
-            .filter { it.hasProposer || proposersForLabel == 0 }
+            // Un corroborador solo no crea cajas sueltas... salvo que esté muy seguro: si el proponente
+            // falló, descartarlas hacía que se saltaran viñetas y globos enteros.
+            .filter { it.hasProposer || proposersForLabel == 0 || it.bestRawConfidence >= SOLO_CORROBORATOR_MIN_CONFIDENCE }
             .map { cluster ->
                 cluster.toRawDetection(
                     totalProposersForLabel = proposersForLabel,
@@ -304,5 +309,6 @@ class EnsembleComicObjectDetector(
 
     private companion object {
         const val TAG = "EnsembleDetector"
+        private const val SOLO_CORROBORATOR_MIN_CONFIDENCE = 0.55f
     }
 }
