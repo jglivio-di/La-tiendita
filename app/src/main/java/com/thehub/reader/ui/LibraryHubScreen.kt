@@ -546,9 +546,10 @@ private fun CoverThumbnail(
         }
     }
 
-    if (coverBitmap != null) {
+    val cover = coverBitmap
+    if (cover != null) {
         Image(
-            bitmap = coverBitmap!!,
+            bitmap = cover,
             contentDescription = title,
             contentScale = ContentScale.Crop,
             modifier = modifier

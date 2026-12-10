@@ -38,7 +38,7 @@ data class ReaderSettings(
     val dimIntensity: Float = 0.45f,
     val blurRadiusDp: Float = 9f,
     val defaultAutoPlaySpeed: AutoPlaySpeed = AutoPlaySpeed.NORMAL,
-    val bubbleMaxZoom: Float = 2.15f,
+    val bubbleMaxZoom: Float = 1.6f,
     /** Valor < 0f usa el brillo automático/del sistema; 0.05f..1.0f fija brillo propio del lector. */
     val readerBrightness: Float = -1f,
     val reduceMotion: Boolean = false,

@@ -18,3 +18,15 @@
 -dontwarn org.tukaani.xz.**
 -dontwarn javax.naming.**
 -dontwarn java.awt.**
+
+# --- v6.3: release con R8 ---
+-keepattributes *Annotation*,Signature,InnerClasses,EnclosingMethod
+-keepclasseswithmembernames class * { native <methods>; }
+-dontwarn org.slf4j.**
+-dontwarn org.apache.commons.vfs2.**
+-dontwarn org.apache.commons.logging.**
+-dontwarn com.github.luben.zstd.**
+-dontwarn org.brotli.**
+-dontwarn org.objectweb.asm.**
+-dontwarn javax.annotation.**
+-dontwarn com.google.errorprone.annotations.**

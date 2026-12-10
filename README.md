@@ -97,3 +97,6 @@ Contrato: entrada `[1,H,W,3]`; una salida `[1,4+C,N]` o `[1,N,4+C]`; clases en e
 - **Micro-paneo continuo:** el deslizamiento es un cambio de objetivo de cámara (sin salto al pasar de paso) y el parche HD se pide a la resolución real mostrada (hasta 4,5x).
 - **Splitter de calles ~4x más rápido** (paso por columnas/filas según ancho mínimo de calle).
 - Eliminado el asset duplicado `manga-panel-detector-yolo26n.tflite#U00e7` (2,8 MB).
+
+- **Release:** ícono adaptativo (con versión monocromática), reglas R8 para junrar/commons-compress/7-Zip, `THIRD_PARTY_NOTICES.md`.
+- **Robustez del análisis:** el contorno de globo y el OCR ya no pueden tumbar la página (recorte protegido, máximo 2 OCR simultáneos).

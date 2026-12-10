@@ -178,7 +178,7 @@ fun computeCenteredCameraTransform(
 
     val fitScaleX = (containerSize.width * fillFraction) / targetRect.width.coerceAtLeast(1f)
     val fitScaleY = (containerSize.height * fillFraction) / targetRect.height.coerceAtLeast(1f)
-    val safeZoom = min(desiredZoom, min(fitScaleX, fitScaleY)).coerceIn(1.1f, 4f)
+    val safeZoom = min(desiredZoom, min(fitScaleX, fitScaleY)).coerceIn(1.1f, GUIDED_MAX_ZOOM)
 
     val deltaToCenter = containerCenter - targetRect.center
     val pan = Offset(
@@ -295,7 +295,7 @@ fun ComicReaderCanvas(
                 containerSize = containerSize,
                 imageRect = imageRect,
                 normalizedTargetBounds = step.normalizedBounds,
-                desiredZoom = 2.0f,
+                desiredZoom = GUIDED_MAX_ZOOM,
                 fillFraction = 0.88f
             )
             is CameraStep.BubbleZoom -> {
@@ -308,7 +308,7 @@ fun ComicReaderCanvas(
                         containerSize = containerSize,
                         imageRect = imageRect,
                         normalizedTargetBounds = parentPanelBounds,
-                        desiredZoom = 2.0f,
+                        desiredZoom = GUIDED_MAX_ZOOM,
                         fillFraction = 0.88f
                     )
                 } else {
@@ -783,7 +783,7 @@ fun ComicPageWithBubbleContour(
                 val bw = bubbleRect.width.coerceAtLeast(1f)
                 val bh = bubbleRect.height.coerceAtLeast(1f)
                 val bubbleTargetScale =
-                    min(settings.bubbleMaxZoom, min(inset.width / bw, inset.height / bh)).coerceAtLeast(1f)
+                    min(min(settings.bubbleMaxZoom, 1.8f), min(inset.width * 0.78f / bw, inset.height * 0.78f / bh)).coerceAtLeast(1f)
                 val halfW = bw * bubbleTargetScale / 2f
                 val halfH = bh * bubbleTargetScale / 2f
                 val targetCx = if (inset.width >= 2f * halfW) {
@@ -908,6 +908,8 @@ private fun PopupRegion(
     }
 }
 
+/** Tope del zoom guiado: la viñeta llena el 88% de la pantalla (antes 2.0x dejaba viñetas angostas diminutas). */
+private const val GUIDED_MAX_ZOOM = 5f
 private const val MIN_CAMERA_SCALE = 1f
 private const val MAX_CAMERA_SCALE = 4f
 private const val DOUBLE_TAP_WINDOW_MS = 185L

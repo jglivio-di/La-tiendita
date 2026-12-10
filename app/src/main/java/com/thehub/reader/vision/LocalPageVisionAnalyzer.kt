@@ -15,6 +15,8 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 import kotlin.math.PI
 import kotlin.math.cos
 import kotlin.math.max
@@ -128,11 +130,13 @@ class LocalPageVisionAnalyzer(
         val ocrFiltered = if (ocrEngine == null) {
             splitCandidates
         } else {
+            // Máximo 2 OCR a la vez: antes se lanzaban todos juntos (un recorte + un reconocimiento por globo).
+            val ocrPermits = Semaphore(2)
             coroutineScope {
                 splitCandidates
                     .map { cand ->
                         async {
-                            val text = extractBubbleText(androidBitmap, cand.bubble.bounds)
+                            val text = ocrPermits.withPermit { extractBubbleText(androidBitmap, cand.bubble.bounds) }
                             cand.copy(bubble = cand.bubble.copy(ocrText = text))
                         }
                     }
@@ -315,7 +319,13 @@ class LocalPageVisionAnalyzer(
 
         if (width < 8 || height < 8) return null
 
-        val crop = Bitmap.createBitmap(bitmap, left, top, width, height)
+        val crop = try {
+            Bitmap.createBitmap(bitmap, left, top, width, height)
+        } catch (e: Exception) {
+            return null
+        } catch (e: OutOfMemoryError) {
+            return null
+        }
         return try {
             engine.recognizeText(crop)?.trim()?.takeIf { hasMeaningfulGlyph(it) }
         } catch (e: CancellationException) {
@@ -365,6 +375,18 @@ object BubbleContourExtractor {
         normalizedBox: Rect,
         rayCount: Int = 64,
         visualProfile: ComicVisualProfile = ComicVisualProfile.DEFAULT
+    ): ContourResult = try {
+        extractOrganicContourUnsafe(bitmap, normalizedBox, rayCount, visualProfile)
+    } catch (t: Throwable) {
+        // Recorte fuera de rango, falta de memoria, etc.: el globo se conserva con su elipse de respaldo.
+        ContourResult(normalizedBox.toFallbackEllipse(rayCount), usedFallback = true)
+    }
+
+    private fun extractOrganicContourUnsafe(
+        bitmap: Bitmap,
+        normalizedBox: Rect,
+        rayCount: Int,
+        visualProfile: ComicVisualProfile
     ): ContourResult {
         val fallback = ContourResult(normalizedBox.toFallbackEllipse(rayCount), usedFallback = true)
         val bw = bitmap.width

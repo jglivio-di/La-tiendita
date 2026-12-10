@@ -4,7 +4,6 @@ import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asAndroidBitmap
-import androidx.compose.ui.graphics.lerp
 import com.thehub.reader.model.CameraStep
 
 /**
@@ -61,8 +60,8 @@ object AdaptiveBackground {
 
     /** Negro puro por debajo de ~0,28 y blanco por encima de ~0,62, con transición suave en medio. */
     fun colorFor(luminance: Float): Color {
-        val t = ((luminance - 0.28f) / 0.34f).coerceIn(0f, 1f)
-        val smooth = t * t * (3f - 2f * t)
-        return lerp(Color.Black, Color.White, smooth)
+        // Golpe seco como en el motion manga: escena oscura -> negro puro, clara -> blanco puro.
+        // El crossfade lo hace animateColorAsState; aquí no hay grises intermedios.
+        return if (luminance < 0.42f) Color.Black else Color.White
     }
 }

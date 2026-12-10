@@ -44,7 +44,7 @@ class ReaderPreferences(context: Context) {
             dimIntensity = sp.getFloat(KEY_DIM_INTENSITY, 0.45f).coerceIn(0.1f, 0.8f),
             blurRadiusDp = sp.getFloat(KEY_BLUR_RADIUS, 9f).coerceIn(0f, 18f),
             defaultAutoPlaySpeed = speed,
-            bubbleMaxZoom = sp.getFloat(KEY_BUBBLE_MAX_ZOOM, 2.15f).coerceIn(1.3f, 2.6f),
+            bubbleMaxZoom = sp.getFloat(KEY_BUBBLE_MAX_ZOOM, 1.6f).coerceIn(1.3f, 2.6f),
             readerBrightness = sp.getFloat(KEY_READER_BRIGHTNESS, -1f),
             reduceMotion = reduceMotion,
             webtoonPageGapDp = sp.getFloat(KEY_WEBTOON_PAGE_GAP, 0f).coerceIn(0f, 24f),
