@@ -1,8 +1,8 @@
 package com.thehub.reader.vision
 
 import android.graphics.Bitmap
-import android.util.Log
 import android.graphics.RectF
+import android.util.Log
 import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asAndroidBitmap
@@ -11,14 +11,14 @@ import com.thehub.reader.model.DetectedPanel
 import com.thehub.reader.model.RawPoint
 import com.thehub.reader.viewmodel.PageVisionAnalyzer
 import java.io.Closeable
-import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.async
-import kotlinx.coroutines.awaitAll
-import kotlinx.coroutines.coroutineScope
 import kotlin.math.PI
 import kotlin.math.cos
 import kotlin.math.max
 import kotlin.math.sin
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 
 data class RawObjectDetection(
     val label: String,
@@ -35,18 +35,19 @@ interface BubbleOcrEngine {
 }
 
 private const val OCR_PAD = 0.04f
-private const val MIN_BUBBLE_AREA_RATIO = 0.0055f
-private const val MIN_BUBBLE_SIDE_RATIO = 0.032f
-private const val MIN_FALLBACK_OCR_CONFIDENCE = 0.78f
-private const val MAX_FALLBACK_AREA_RATIO = 0.30f
+private const val MIN_OCR_PAD_PX = 5
+private const val MIN_BUBBLE_AREA_RATIO = 0.0012f
+private const val MIN_BUBBLE_SIDE_RATIO = 0.020f
+private const val MIN_FALLBACK_OCR_CONFIDENCE = 0.42f
+private const val MAX_FALLBACK_AREA_RATIO = 0.35f
 
 class LocalPageVisionAnalyzer(
     private val detector: ComicObjectDetector,
     private val ocrEngine: BubbleOcrEngine? = null,
     private val minPanelConfidence: Float = 0.45f,
-    private val minBubbleConfidence: Float = 0.56f,
+    private val minBubbleConfidence: Float = 0.42f,
     /** Con OCR activo, un globo sin texto (con contorno real cerrado) se acepta con alta confianza. */
-    private val minConfidenceWithoutText: Float = 0.72f,
+    private val minConfidenceWithoutText: Float = 0.75f,
     /** Dirección de lectura vigente (el refinador la usa para expandir viñetas con globos huérfanos). */
     private val isRtlProvider: () -> Boolean = { false }
 ) : PageVisionAnalyzer, Closeable {
@@ -137,8 +138,8 @@ class LocalPageVisionAnalyzer(
                         val b = cand.bubble
                         val area = b.bounds.width * b.bounds.height
                         if (cand.usedFallback) {
-                            // Un contorno fallido (sin interior claro encerrado) suele ser rostro o fondo:
-                            // solo se conserva si tiene texto claro, alta confianza y tamaño razonable.
+                            // Cartelas de color o globos sin fondo blanco puro: si el OCR leyó texto válido,
+                            // se aceptan desde minBubbleConfidence sin exigir 0.78f.
                             b.ocrText != null &&
                                 b.confidence >= MIN_FALLBACK_OCR_CONFIDENCE &&
                                 area <= MAX_FALLBACK_AREA_RATIO
@@ -158,7 +159,7 @@ class LocalPageVisionAnalyzer(
     }
 
     /**
-     * Refina las detecciones crudas con [ComicDetectionRefiner] y rescata globos de viñetas mudas con
+     * Refina las detecciones crudas con [ComicDetectionRefiner] y rescata globos con
      * [SilentPanelBubbleRescuer]. Si algo falla se devuelven las detecciones originales: el posproceso
      * nunca debe impedir abrir una página.
      */
@@ -184,7 +185,9 @@ class LocalPageVisionAnalyzer(
                 }
             }
             val out = ArrayList<RawObjectDetection>()
-            refined.panels.forEach { out += RawObjectDetection(label = "panel", confidence = it.score, normalizedBox = it.rect.toNormalized(w, h)) }
+            refined.panels.forEach {
+                out += RawObjectDetection(label = "panel", confidence = it.score, normalizedBox = it.rect.toNormalized(w, h))
+            }
             // Los globos rescatados ya fueron validados por OCR: no se descartan por confianza intermedia
             refined.bubbles.forEach {
                 out += RawObjectDetection(
@@ -257,15 +260,17 @@ class LocalPageVisionAnalyzer(
     }
 
     /**
-     * Descarta ruido del OCR y micro-alucinaciones de 1-2 glifos sueltos (como onomatopeyas
-     * japonesas aisladas o trazos). Exige al menos 3 caracteres alfanuméricos o una palabra
-     * corta de >= 2 letras ASCII/latinas (p. ej. "SÍ", "NO", "OK").
+     * Descarta ruido del OCR y micro-alucinaciones de 1-2 glifos sueltos.
+     * Exige al menos 3 caracteres alfanuméricos, una palabra corta de >= 2 letras latinas
+     * ("SÍ", "NO", "OK"), o 1 letra con signo expresivo ("¿Y?", "¡O!").
      */
     private fun hasMeaningfulGlyph(text: String): Boolean {
         val alnum = text.filter { it.isLetterOrDigit() }
         if (alnum.length >= 3) return true
         val latinLetters = alnum.count { it.code < 0x0370 && it.isLetter() }
-        return latinLetters >= 2
+        if (latinLetters >= 2) return true
+        val hasExpressivePunctuation = text.any { it == '?' || it == '¿' || it == '!' || it == '¡' }
+        return latinLetters >= 1 && hasExpressivePunctuation
     }
 
     private suspend fun extractBubbleText(
@@ -273,21 +278,19 @@ class LocalPageVisionAnalyzer(
         normalizedBox: Rect
     ): String? {
         val engine = ocrEngine ?: return null
-        // Margen del 4%: una caja ajustada puede cortar el borde de letras y signos.
-        val padX = normalizedBox.width * OCR_PAD
-        val padY = normalizedBox.height * OCR_PAD
-        val l = ((normalizedBox.left - padX) * bitmap.width).toInt().coerceIn(0, bitmap.width - 1)
-        val t = ((normalizedBox.top - padY) * bitmap.height).toInt().coerceIn(0, bitmap.height - 1)
-        val r = ((normalizedBox.right + padX) * bitmap.width).toInt().coerceIn(l + 1, bitmap.width)
-        val b = ((normalizedBox.bottom + padY) * bitmap.height).toInt().coerceIn(t + 1, bitmap.height)
-        val left = l
-        val top = t
+        // Margen mínimo de 5 px para evitar recortar bordes de texto en globos muy pequeños.
+        val padPxX = maxOf((normalizedBox.width * OCR_PAD * bitmap.width).toInt(), MIN_OCR_PAD_PX)
+        val padPxY = maxOf((normalizedBox.height * OCR_PAD * bitmap.height).toInt(), MIN_OCR_PAD_PX)
+        val l = ((normalizedBox.left * bitmap.width).toInt() - padPxX).coerceIn(0, bitmap.width - 1)
+        val t = ((normalizedBox.top * bitmap.height).toInt() - padPxY).coerceIn(0, bitmap.height - 1)
+        val r = ((normalizedBox.right * bitmap.width).toInt() + padPxX).coerceIn(l + 1, bitmap.width)
+        val b = ((normalizedBox.bottom * bitmap.height).toInt() + padPxY).coerceIn(t + 1, bitmap.height)
         val width = r - l
         val height = b - t
 
         if (width < 8 || height < 8) return null
 
-        val crop = Bitmap.createBitmap(bitmap, left, top, width, height)
+        val crop = Bitmap.createBitmap(bitmap, l, t, width, height)
         return try {
             engine.recognizeText(crop)?.trim()?.takeIf { hasMeaningfulGlyph(it) }
         } catch (e: CancellationException) {
@@ -367,7 +370,7 @@ object BubbleContourExtractor {
 
         val g = FloatArray(n) { pixelLuma(px[it]) }
 
-        // 1. Blanco interior del globo (percentil 90 del núcleo central) usando FloatArray primitivo
+        // 1. Interior claro o crema/amarillo del globo (percentil 95 del núcleo central)
         val cx0 = (sw * 0.28f).toInt(); val cx1 = (sw * 0.72f).toInt()
         val cy0 = (sh * 0.28f).toInt(); val cy1 = (sh * 0.72f).toInt()
         val centerCount = (cx1 - cx0).coerceAtLeast(0) * (cy1 - cy0).coerceAtLeast(0)
@@ -381,8 +384,8 @@ object BubbleContourExtractor {
             }
         }
         java.util.Arrays.sort(center)
-        val whiteRef = center[(centerCount * 0.90f).toInt().coerceAtMost(centerCount - 1)]
-        val whiteThreshold = max(165f, whiteRef - 24f)
+        val whiteRef = center[(centerCount * 0.95f).toInt().coerceAtMost(centerCount - 1)]
+        val whiteThreshold = max(145f, whiteRef - 28f)
         val bright = BooleanArray(n) { g[it] >= whiteThreshold }
 
         // 2. Componente conectada (4-vecinos) que más cubre el centro del box
@@ -458,8 +461,6 @@ object BubbleContourExtractor {
         if (area > 0.85f * n && borderFilled > 0.14f * perimeter) return fallback
 
         // 4. Absorber SOLO el trazo negro de tinta pegado al borde del globo blanco.
-        // Usamos conectividad de 4-vecinos y máximo 3 pasos para que la línea negra incluya
-        // el borde exterior sin saltarse a globos adyacentes ni arrastrar el fondo.
         val inkThreshold = minOf(145f, whiteThreshold - 35f)
         val mask = BooleanArray(n) { !outside[it] }
         val dist = IntArray(n) { if (mask[it]) 0 else -1 }
@@ -492,7 +493,6 @@ object BubbleContourExtractor {
         }
 
         // Cierre morfológico suave (1 px) + 1 dilatación externa mínima para cubrir el borde anti-aliased
-        // de la línea negra sin dejar halo gris/blanco alrededor.
         val closed = dilateOnce(closeMask(mask, sw, sh), sw, sh)
 
         // 5. Rastreo exacto de frontera exterior (Moore-Neighbor tracing) sobre buffers primitivos
