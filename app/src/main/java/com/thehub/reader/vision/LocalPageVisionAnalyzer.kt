@@ -43,7 +43,7 @@ private const val MAX_FALLBACK_AREA_RATIO = 0.30f
 class LocalPageVisionAnalyzer(
     private val detector: ComicObjectDetector,
     private val ocrEngine: BubbleOcrEngine? = null,
-    private val minPanelConfidence: Float = 0.45f,
+    private val minPanelConfidence: Float = 0.36f,
     private val minBubbleConfidence: Float = 0.56f,
     /** Con OCR activo, un globo sin texto (con contorno real cerrado) se acepta con alta confianza. */
     private val minConfidenceWithoutText: Float = 0.72f,
@@ -157,11 +157,27 @@ class LocalPageVisionAnalyzer(
         val bubbles = deduplicateOverlappingBubbles(ocrFiltered)
             .mapIndexed { idx, cand -> cand.bubble.copy(id = idx + 1) }
 
-        val validatedPanels = CrossAgentValidator.validate(
+        val profile = visualProfileProvider()
+        val splitPanels = GutterPanelSplitter.splitMergedPanels(
+            bitmap = androidBitmap,
             panels = rawPanels,
-            panelConfidences = panelConfidences,
+            visualProfile = profile
+        )
+        val splitConfidences = splitPanels.map { sp ->
+            rawPanels.indices.maxByOrNull { idx ->
+                val a = rawPanels[idx].bounds
+                val b = sp.bounds
+                val w = max(0f, min(a.right, b.right) - max(a.left, b.left))
+                val h = max(0f, min(a.bottom, b.bottom) - max(a.top, b.top))
+                (w * h) / (b.width * b.height).coerceAtLeast(1e-5f)
+            }?.let { panelConfidences.getOrElse(it) { 0.68f } } ?: 0.68f
+        }
+
+        val validatedPanels = CrossAgentValidator.validate(
+            panels = splitPanels,
+            panelConfidences = splitConfidences,
             bubbles = bubbles,
-            visualProfile = visualProfileProvider(),
+            visualProfile = profile,
             isRtl = isRtlProvider()
         )
 

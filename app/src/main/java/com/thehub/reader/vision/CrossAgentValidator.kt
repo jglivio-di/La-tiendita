@@ -9,12 +9,11 @@ import kotlin.math.max
 import kotlin.math.min
 
 /**
- * Agente de validación cruzada Viñeta <-> Globo <-> OCR <-> Perfil Visual.
- *
- * Se ejecuta DESPUÉS de la extracción de contornos, separación de globos pegados y OCR ML Kit:
- *  1. Desempata viñetas solapadas favoreciendo la que contiene completos más globos con texto.
- *  2. Poda falsas viñetas de confianza intermedia sin globos ni OCR (títulos, números, figuras sueltas).
- *  3. Expande viñetas o crea marcos sintéticos para que ningún globo verificado quede huérfano.
+ * Agente de validación cruzada Viñeta <-> Globo <-> OCR <-> Perfil Visual:
+ *  1. Elimina super-cajas que envuelven 2+ sub-viñetas reales (evita saltarse paneles).
+ *  2. Desempata solapamientos reales por cobertura de globos verificados.
+ *  3. Conserva viñetas silenciosas legítimas (sin diálogo) bajando el umbral de poda.
+ *  4. Ancla o enmarca globos verificados que hayan quedado fuera de toda viñeta.
  */
 object CrossAgentValidator {
 
@@ -35,16 +34,35 @@ object CrossAgentValidator {
         val initial = panels.mapIndexed { idx, p ->
             ScoredPanel(
                 panel = p,
-                confidence = panelConfidences.getOrElse(idx) { 0.75f }
+                confidence = panelConfidences.getOrElse(idx) { 0.72f }
             )
         }.toMutableList()
 
-        val deduplicated = deduplicatePanelsByBubbleCoverage(initial, bubbles).toMutableList()
-        val pruned = pruneContentlessFalsePanels(deduplicated, bubbles, visualProfile).toMutableList()
+        val withoutContainers = dropContainerSuperPanels(initial)
+        val deduplicated = deduplicatePanelsByBubbleCoverage(withoutContainers, bubbles).toMutableList()
+        val pruned = pruneContentlessFalsePanels(deduplicated, bubbles).toMutableList()
         val anchored = anchorOrphanBubblesToPanels(pruned, bubbles, isRtl)
 
         return anchored.mapIndexed { idx, sp ->
             sp.panel.copy(id = idx + 1)
+        }
+    }
+
+    /**
+     * Si una caja grande contiene 2 o más viñetas más pequeñas bien separadas entre sí,
+     * la caja grande es una fusión errónea de fila/columna y se descarta.
+     */
+    private fun dropContainerSuperPanels(panels: List<ScoredPanel>): List<ScoredPanel> {
+        if (panels.size <= 2) return panels
+        return panels.filterIndexed { idx, outer ->
+            val outerArea = outer.panel.bounds.width * outer.panel.bounds.height
+            val children = panels.filterIndexed { innerIdx, inner ->
+                if (innerIdx == idx) return@filterIndexed false
+                val innerArea = inner.panel.bounds.width * inner.panel.bounds.height
+                innerArea < outerArea * 0.72f &&
+                    containment(inner.panel.bounds, outer.panel.bounds) >= 0.75f
+            }
+            children.size < 2
         }
     }
 
@@ -61,7 +79,8 @@ object CrossAgentValidator {
                 countVerifiedBubblesInside(sp.panel.bounds, bubbles, ocrOnly = false)
             }.thenByDescending { sp ->
                 sp.confidence
-            }.thenByDescending { sp ->
+            }.thenBy { sp ->
+                // Preferir la caja más ajustada cuando tienen exactamente los mismos globos
                 sp.panel.bounds.width * sp.panel.bounds.height
             }
         )
@@ -71,9 +90,9 @@ object CrossAgentValidator {
             val r = cand.panel.bounds
             val duplicate = kept.any { existing ->
                 val er = existing.panel.bounds
-                iou(r, er) >= 0.42f ||
-                    containment(r, er) >= 0.72f ||
-                    containment(er, r) >= 0.72f
+                iou(r, er) >= 0.45f ||
+                    containment(r, er) >= 0.76f ||
+                    containment(er, r) >= 0.76f
             }
             if (!duplicate) kept.add(cand)
         }
@@ -82,12 +101,9 @@ object CrossAgentValidator {
 
     private fun pruneContentlessFalsePanels(
         panels: List<ScoredPanel>,
-        bubbles: List<DetectedBubble>,
-        visualProfile: ComicVisualProfile
+        bubbles: List<DetectedBubble>
     ): List<ScoredPanel> {
         if (panels.isEmpty()) return panels
-
-        val minSilentConfidence = if (visualProfile.colorMode == ComicColorMode.BW_INK) 0.66f else 0.70f
 
         return panels.filter { sp ->
             val r = sp.panel.bounds
@@ -95,10 +111,12 @@ object CrossAgentValidator {
             val bubbleCount = countVerifiedBubblesInside(r, bubbles, ocrOnly = false)
             if (bubbleCount > 0) return@filter true
 
-            val isHeaderStrip = r.top < 0.13f && r.height < 0.17f && sp.confidence < 0.82f
-            if (isHeaderStrip) return@filter false
+            // Solo filtrar tiras muy angostas pegadas al borde superior (encabezados/números de página)
+            val isHeaderNoise = r.top < 0.08f && r.height < 0.11f && sp.confidence < 0.78f
+            if (isHeaderNoise) return@filter false
 
-            sp.confidence >= minSilentConfidence && area >= 0.10f
+            // Permitir paneles silenciosos legítimos (como los primeros planos sin texto)
+            sp.confidence >= 0.46f && area >= 0.045f
         }
     }
 
@@ -110,7 +128,7 @@ object CrossAgentValidator {
         if (bubbles.isEmpty()) return panels
 
         val verifiedBubbles = bubbles
-            .filter { it.ocrText != null || it.confidence >= 0.72f }
+            .filter { it.ocrText != null || it.confidence >= 0.65f }
             .sortedWith(
                 compareBy<DetectedBubble> { it.bounds.top }
                     .thenBy { if (isRtl) -it.bounds.right else it.bounds.left }
@@ -179,7 +197,7 @@ object CrossAgentValidator {
                             bounds = framed,
                             polygon = framed.toQuadPolygon()
                         ),
-                        confidence = 0.75f
+                        confidence = 0.72f
                     )
                 )
             }

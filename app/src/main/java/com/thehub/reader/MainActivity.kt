@@ -73,7 +73,7 @@ class MainActivity : ComponentActivity() {
                             ),
                             diskCache = diskCache,
                             fingerprintProvider = { "${activeFingerprint}__${activeVisualProfile.cacheTag}" },
-                            detectorSignature = detectorBundle.signature + "+refiner3",
+                            detectorSignature = detectorBundle.signature + "+refiner4",
                             directionProvider = { activeDirection }
                         )
 
