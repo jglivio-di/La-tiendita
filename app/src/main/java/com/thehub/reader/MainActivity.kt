@@ -70,7 +70,7 @@ class MainActivity : ComponentActivity() {
                             ),
                             diskCache = diskCache,
                             fingerprintProvider = { activeFingerprint },
-                            detectorSignature = detectorBundle.signature + "+refiner2", // invalida cachés previas al refinador,
+                            detectorSignature = detectorBundle.signature + "+refiner1", // invalida cachés previas al refinador,
                             directionProvider = { activeDirection }
                         )
 
