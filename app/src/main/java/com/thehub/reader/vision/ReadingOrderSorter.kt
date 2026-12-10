@@ -70,10 +70,15 @@ object ReadingOrderSorter {
         rawPanels: List<DetectedPanel>,
         rawBubbles: List<DetectedBubble>,
         direction: ReadingDirection,
-        pageAspectRatio: Float = 0.67f
+        pageAspectRatio: Float = 0.67f,
+        visualProfile: ComicVisualProfile = ComicVisualProfile.DEFAULT
     ): OrderedPageLayout {
         val strategy = strategyFor(direction)
-        val isDoubleSpread = pageAspectRatio >= 1.15f
+        val isDoubleSpread = when (visualProfile.pageFormat) {
+            ComicPageFormat.WEBTOON_STRIP -> false
+            ComicPageFormat.DOUBLE_SPREAD -> pageAspectRatio >= 1.18f
+            ComicPageFormat.STANDARD_PAGE -> pageAspectRatio >= 1.28f
+        }
         // Composición conflictiva (splash con sub-viñetas encimadas): se degrada a página completa
         val sanePanels = if (isConflictingLayout(rawPanels)) emptyList() else rawPanels
         val basePanels = if (sanePanels.isEmpty() && rawBubbles.isNotEmpty()) {
@@ -175,7 +180,11 @@ object ReadingOrderSorter {
             val r = panel.bounds
             val crossesCenter = r.left < 0.42f && r.right > 0.58f
             val isWideSpreadPanel = r.width > 0.72f && (r.width * pageAspectRatio) > (r.height * 1.25f)
-            if (crossesCenter && isWideSpreadPanel) {
+            val hasCenterStraddlingBubble = bubbles.any { b ->
+                b.bounds.left < 0.47f && b.bounds.right > 0.53f &&
+                    b.bounds.center.y in r.top..r.bottom
+            }
+            if (crossesCenter && isWideSpreadPanel && !hasCenterStraddlingBubble) {
                 val cutX = findBubbleAwareCutX(r.left, r.right, bubbles)
                 if (cutX - r.left >= 0.20f && r.right - cutX >= 0.20f) {
                     out.add(rectPanel(nextSynthId++, Rect(r.left, r.top, cutX, r.bottom)))

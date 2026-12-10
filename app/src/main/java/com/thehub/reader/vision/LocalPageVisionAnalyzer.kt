@@ -71,16 +71,17 @@ class LocalPageVisionAnalyzer(
         // Posproceso espacial (cartelas, viñetas partidas, globos huérfanos) + rescate de viñetas mudas
         val rawDetections = refineDetections(androidBitmap, detected)
 
-        val panels = rawDetections
+        val panelItems = rawDetections
             .filter { it.label.equals("panel", ignoreCase = true) && it.confidence >= minPanelConfidence }
-            .mapIndexed { idx, det ->
-                val clamped = det.normalizedBox.clampUnit()
-                DetectedPanel(
-                    id = idx + 1,
-                    bounds = clamped,
-                    polygon = clamped.toQuadPolygon()
-                )
-            }
+        val panelConfidences = panelItems.map { it.confidence }
+        val rawPanels = panelItems.mapIndexed { idx, det ->
+            val clamped = det.normalizedBox.clampUnit()
+            DetectedPanel(
+                id = idx + 1,
+                bounds = clamped,
+                polygon = clamped.toQuadPolygon()
+            )
+        }
 
         // Orden correcto: detectar -> filtrar mini-detecciones -> contorno -> separar globos pegados -> OCR -> depurar falsos positivos.
         val detectedCandidates = rawDetections
@@ -156,7 +157,15 @@ class LocalPageVisionAnalyzer(
         val bubbles = deduplicateOverlappingBubbles(ocrFiltered)
             .mapIndexed { idx, cand -> cand.bubble.copy(id = idx + 1) }
 
-        return panels to bubbles
+        val validatedPanels = CrossAgentValidator.validate(
+            panels = rawPanels,
+            panelConfidences = panelConfidences,
+            bubbles = bubbles,
+            visualProfile = visualProfileProvider(),
+            isRtl = isRtlProvider()
+        )
+
+        return validatedPanels to bubbles
     }
 
     /**

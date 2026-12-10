@@ -402,6 +402,7 @@ fun ComicReaderScreen(
                 stepIndex = state.currentStepIndex,
                 totalSteps = state.steps.size,
                 viewMode = state.viewMode,
+                visualProfileLabel = state.visualProfile.summaryLabel,
                 isPeekingFullPage = state.isPeekingFullPage,
                 onBackClick = onBackToLibrary,
                 onTogglePeekClick = onTogglePeekFullPage,
@@ -606,16 +607,18 @@ private fun ReaderTopBar(
     stepIndex: Int,
     totalSteps: Int,
     viewMode: ViewStyleMode,
+    visualProfileLabel: String = "",
     isPeekingFullPage: Boolean,
     onBackClick: () -> Unit,
     onTogglePeekClick: () -> Unit,
     onOpenSettingsClick: () -> Unit
 ) {
     val isWebtoon = viewMode == ViewStyleMode.WEBTOON
+    val profileSuffix = if (visualProfileLabel.isNotBlank()) " · $visualProfileLabel" else ""
     val subtitle = if (isWebtoon) {
-        "Pág. ${pageIndex + 1}/$totalPages · Modo Webtoon"
+        "Pág. ${pageIndex + 1}/$totalPages · Modo Webtoon$profileSuffix"
     } else {
-        "Pág. ${pageIndex + 1}/$totalPages · Paso ${stepIndex + 1}/$totalSteps · ${viewMode.label}"
+        "Pág. ${pageIndex + 1}/$totalPages · Paso ${stepIndex + 1}/$totalSteps · ${viewMode.label}$profileSuffix"
     }
 
     Surface(

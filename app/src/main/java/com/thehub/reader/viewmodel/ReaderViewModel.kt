@@ -477,7 +477,7 @@ class ReaderViewModel(
                 val rebuiltSteps = if (pageSource is DemoSampleComicSource && state.pageIndex == 0) {
                     listOf(CameraStep.FullPage)
                 } else {
-                    val layout = ReadingOrderSorter.sortPage(cached.first, cached.second, state.direction, aspect)
+                    val layout = ReadingOrderSorter.sortPage(cached.first, cached.second, state.direction, aspect, state.visualProfile)
                     ReadingOrderSorter.buildCameraSteps(layout, newMode, isCoverPage = (state.pageIndex == 0))
                 }
                 stepIterator.replaceSteps(rebuiltSteps, preserveIndex = true)
@@ -562,7 +562,7 @@ class ReaderViewModel(
                     if (pageSource is DemoSampleComicSource && targetPage == 0) {
                         listOf(CameraStep.FullPage)
                     } else {
-                        val layout = ReadingOrderSorter.sortPage(panels, bubbles, currentDirection, aspect)
+                        val layout = ReadingOrderSorter.sortPage(panels, bubbles, currentDirection, aspect, _uiState.value.visualProfile)
                         ReadingOrderSorter.buildCameraSteps(layout, currentViewMode, isCoverPage = (targetPage == 0))
                     }
                 }
@@ -785,7 +785,7 @@ class ReaderViewModel(
                 val reorderedSteps = if (pageSource is DemoSampleComicSource && state.pageIndex == 0) {
                     listOf(CameraStep.FullPage)
                 } else {
-                    val layout = ReadingOrderSorter.sortPage(cached.first, cached.second, newDirection, aspect)
+                    val layout = ReadingOrderSorter.sortPage(cached.first, cached.second, newDirection, aspect, state.visualProfile)
                     ReadingOrderSorter.buildCameraSteps(layout, state.viewMode, isCoverPage = (state.pageIndex == 0))
                 }
                 stepIterator.replaceSteps(reorderedSteps, preserveIndex = false)

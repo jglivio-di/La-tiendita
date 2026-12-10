@@ -13,20 +13,25 @@ import kotlin.math.max
 import kotlin.math.min
 
 /**
- * Estrategia de fusión multi-modelo (Ensemble + Weighted Boxes Fusion + Supresión de Duplicados)
- * diseñada para combinar varios detectores TFLite:
- *  - `panel_detector.tflite` + `manga-panel-detector-yolo26n.tflite` para viñetas
- *  - `bubble_detector.tflite` + `yolo_seeneva.tflite` para globos de texto
- * sin duplicar jamás pasos de cámara (`CameraStep`).
+ * Estrategia de fusión multi-modelo con consenso jerárquico por roles (`PROPOSER` vs `CORROBORATOR`):
+ *  - Los agentes `PROPOSER` lideran según el perfil visual detectado (`ComicVisualProfile`) y la dirección.
+ *  - Los agentes `CORROBORATOR` NO pueden crear cajas sueltas por su cuenta: solo refuerzan y refinan
+ *    cajas propuestas por un agente principal, eliminando las colisiones entre modelos.
  */
 class EnsembleComicObjectDetector(
     private val entries: List<ModelEntry>,
-    private val fusionIouThreshold: Float = 0.50f,
+    private val fusionIouThreshold: Float = 0.48f,
     private val secondaryIouThreshold: Float = 0.45f,
     private val containmentThreshold: Float = 0.82f,
-    private val consensusBonusPerPeer: Float = 0.08f,
+    private val consensusBonusPerPeer: Float = 0.09f,
     private val singleModelScale: Float = 0.94f
 ) : ComicObjectDetector, Closeable {
+
+    enum class AgentRole {
+        PROPOSER,
+        CORROBORATOR,
+        DISABLED
+    }
 
     data class ModelEntry(
         val id: String,
@@ -45,8 +50,14 @@ class EnsembleComicObjectDetector(
     @Volatile
     var activeVisualProfile: ComicVisualProfile = ComicVisualProfile.DEFAULT
 
+    private data class RoleAssignment(
+        val role: AgentRole,
+        val weight: Float
+    )
+
     private data class WeightedDetection(
         val modelIndex: Int,
+        val role: AgentRole,
         val label: String,
         val rawConfidence: Float,
         val modelWeight: Float,
@@ -58,12 +69,15 @@ class EnsembleComicObjectDetector(
     private class FusionCluster(first: WeightedDetection) {
         val label: String = first.label
         private val modelIndices = mutableSetOf(first.modelIndex)
+        var hasProposer: Boolean = (first.role == AgentRole.PROPOSER)
+            private set
 
         private var sumWeight = first.weightedScore.coerceAtLeast(1e-4f)
         private var sumLeft = first.box.left * sumWeight
         private var sumTop = first.box.top * sumWeight
         private var sumRight = first.box.right * sumWeight
         private var sumBottom = first.box.bottom * sumWeight
+        private var maxProposerConfidence = if (first.role == AgentRole.PROPOSER) first.rawConfidence else 0f
         private var maxRawConfidence = first.rawConfidence
 
         var fusedBox: Rect = first.box
@@ -71,6 +85,12 @@ class EnsembleComicObjectDetector(
 
         fun add(det: WeightedDetection) {
             modelIndices.add(det.modelIndex)
+            if (det.role == AgentRole.PROPOSER) {
+                hasProposer = true
+                if (det.rawConfidence > maxProposerConfidence) {
+                    maxProposerConfidence = det.rawConfidence
+                }
+            }
             val w = det.weightedScore.coerceAtLeast(1e-4f)
             sumWeight += w
             sumLeft += det.box.left * w
@@ -89,15 +109,15 @@ class EnsembleComicObjectDetector(
         }
 
         fun toRawDetection(
-            totalModelsForLabel: Int,
+            totalProposersForLabel: Int,
             consensusBonusPerPeer: Float,
             singleModelScale: Float
         ): RawObjectDetection {
             val distinctPeers = (modelIndices.size - 1).coerceAtLeast(0)
-            val baseConfidence = maxRawConfidence
+            val baseConfidence = if (maxProposerConfidence > 0f) maxProposerConfidence else maxRawConfidence
             val adjusted = if (distinctPeers > 0) {
                 (baseConfidence * (1f + consensusBonusPerPeer * distinctPeers)).coerceIn(0f, 1f)
-            } else if (totalModelsForLabel > 1) {
+            } else if (totalProposersForLabel > 1) {
                 (baseConfidence * singleModelScale).coerceIn(0f, 1f)
             } else {
                 baseConfidence.coerceIn(0f, 1f)
@@ -115,11 +135,15 @@ class EnsembleComicObjectDetector(
         val direction = activeDirection
         val profile = activeVisualProfile
 
+        val assignments = entries.map { resolveRoleAssignment(it, direction, profile) }
+
         val perModelDetections: List<List<WeightedDetection>> = coroutineScope {
             entries.mapIndexed { idx, entry ->
                 async {
-                    val weight = effectiveWeightFor(entry, direction, profile)
-                    if (weight <= 0f) return@async emptyList()
+                    val assignment = assignments[idx]
+                    if (assignment.role == AgentRole.DISABLED || assignment.weight <= 0f) {
+                        return@async emptyList()
+                    }
                     try {
                         entry.detector.detectObjects(bitmap)
                             .filter { det ->
@@ -130,9 +154,10 @@ class EnsembleComicObjectDetector(
                             .map { det ->
                                 WeightedDetection(
                                     modelIndex = idx,
+                                    role = assignment.role,
                                     label = det.label.lowercase(),
                                     rawConfidence = det.confidence,
-                                    modelWeight = weight,
+                                    modelWeight = assignment.weight,
                                     box = det.normalizedBox
                                 )
                             }
@@ -152,21 +177,59 @@ class EnsembleComicObjectDetector(
         val fusedByClass = allDetections
             .groupBy { it.label }
             .flatMap { (label, detections) ->
-                val modelsContributingToLabel = entries.count { entry ->
-                    entry.weightFor(direction) > 0f &&
-                        entry.allowedLabels.any { it.equals(label, ignoreCase = true) }
+                val proposersForLabel = entries.indices.count { idx ->
+                    assignments[idx].role == AgentRole.PROPOSER &&
+                        assignments[idx].weight > 0f &&
+                        entries[idx].allowedLabels.any { it.equals(label, ignoreCase = true) }
                 }
-                fuseClassDetections(detections, modelsContributingToLabel)
+                fuseClassDetections(detections, proposersForLabel)
             }
 
         return suppressResidualDuplicates(fusedByClass)
     }
 
+    private fun resolveRoleAssignment(
+        entry: ModelEntry,
+        direction: ReadingDirection,
+        profile: ComicVisualProfile
+    ): RoleAssignment {
+        val base = entry.weightFor(direction)
+        if (base <= 0f) return RoleAssignment(AgentRole.DISABLED, 0f)
+
+        val isBw = profile.colorMode == ComicColorMode.BW_INK
+        val isRtl = direction == ReadingDirection.RTL
+
+        return when (entry.id) {
+            "manga_panel_yolo26n" -> when {
+                isBw -> RoleAssignment(AgentRole.PROPOSER, max(base, 1.35f))
+                isRtl -> RoleAssignment(AgentRole.PROPOSER, base)
+                else -> RoleAssignment(AgentRole.CORROBORATOR, 0.70f)
+            }
+            "panel_v1" -> when {
+                isBw && isRtl -> RoleAssignment(AgentRole.CORROBORATOR, 0.75f)
+                isBw -> RoleAssignment(AgentRole.CORROBORATOR, 0.85f)
+                else -> RoleAssignment(AgentRole.PROPOSER, max(base, 1.25f))
+            }
+            "yolo_seeneva" -> RoleAssignment(
+                AgentRole.PROPOSER,
+                if (isBw || isRtl) max(base, 1.25f) else base
+            )
+            "bubble_v1" -> RoleAssignment(
+                AgentRole.PROPOSER,
+                if (!isBw) max(base, 1.15f) else base
+            )
+            else -> RoleAssignment(AgentRole.PROPOSER, base)
+        }
+    }
+
     private fun fuseClassDetections(
         detections: List<WeightedDetection>,
-        modelsContributingToLabel: Int
+        proposersForLabel: Int
     ): List<RawObjectDetection> {
-        val sorted = detections.sortedByDescending { it.weightedScore }
+        val sorted = detections.sortedWith(
+            compareBy<WeightedDetection> { it.role != AgentRole.PROPOSER }
+                .thenByDescending { it.weightedScore }
+        )
         val clusters = ArrayList<FusionCluster>()
 
         for (det in sorted) {
@@ -181,18 +244,20 @@ class EnsembleComicObjectDetector(
             }
             if (bestCluster != null) {
                 bestCluster.add(det)
-            } else {
+            } else if (det.role == AgentRole.PROPOSER || proposersForLabel == 0) {
                 clusters.add(FusionCluster(det))
             }
         }
 
-        return clusters.map { cluster ->
-            cluster.toRawDetection(
-                totalModelsForLabel = modelsContributingToLabel,
-                consensusBonusPerPeer = consensusBonusPerPeer,
-                singleModelScale = singleModelScale
-            )
-        }
+        return clusters
+            .filter { it.hasProposer || proposersForLabel == 0 }
+            .map { cluster ->
+                cluster.toRawDetection(
+                    totalProposersForLabel = proposersForLabel,
+                    consensusBonusPerPeer = consensusBonusPerPeer,
+                    singleModelScale = singleModelScale
+                )
+            }
     }
 
     private fun suppressResidualDuplicates(
@@ -223,33 +288,12 @@ class EnsembleComicObjectDetector(
         return (inter / small) >= containmentThreshold && (small / large) >= 0.40f
     }
 
-    private fun effectiveWeightFor(
-        entry: ModelEntry,
-        direction: ReadingDirection,
-        profile: ComicVisualProfile
-    ): Float {
-        val base = entry.weightFor(direction)
-        if (base <= 0f) return 0f
-        return when (entry.id) {
-            "manga_panel_yolo26n" -> when {
-                profile.colorMode == ComicColorMode.FULL_COLOR && direction == ReadingDirection.LTR -> 0f
-                profile.colorMode == ComicColorMode.BW_INK -> max(base, 1.28f)
-                else -> base
-            }
-            "panel_v1" -> when {
-                profile.colorMode == ComicColorMode.BW_INK && direction == ReadingDirection.RTL -> base * 0.85f
-                else -> base
-            }
-            else -> base
-        }
-    }
-
     private fun iou(a: Rect, b: Rect): Float {
         val w = max(0f, min(a.right, b.right) - max(a.left, b.left))
         val h = max(0f, min(a.bottom, b.bottom) - max(a.top, b.top))
         val inter = w * h
         val union = a.width * a.height + b.width * b.height - inter
-        return if (union <= 0f) 0f else inter / union
+        return if (union <= 1e-6f) 0f else inter / union
     }
 
     override fun close() {
