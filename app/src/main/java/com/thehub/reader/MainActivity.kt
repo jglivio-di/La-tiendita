@@ -175,6 +175,7 @@ class MainActivity : ComponentActivity() {
 private const val PANEL_MODEL_ASSET = "panel_detector.tflite"
 private const val MANGA_PANEL_MODEL_ASSET = "manga-panel-detector-yolo26n.tflite"
 private const val BUBBLE_MODEL_ASSET = "bubble_detector.tflite"
+private const val BUBBLE_V2_MODEL_ASSET = "bubble_detector_v2.tflite"
 private const val SEENEva_BUBBLE_MODEL_ASSET = "yolo_seeneva.tflite"
 private const val LOG_TAG = "TheHub"
 
@@ -189,7 +190,7 @@ private fun buildDetectorBundle(appContext: Context): DetectorBundle {
     val activeIds = mutableListOf<String>()
 
     // 1) Detectores de viñetas (occidental + especialista en manga)
-    loadYoloDetectorIfAvailable(appContext, PANEL_MODEL_ASSET, "panel")?.let { model ->
+    loadYoloDetectorIfAvailable(appContext, PANEL_MODEL_ASSET, listOf("panel"))?.let { model ->
         entries.add(
             EnsembleComicObjectDetector.ModelEntry(
                 id = "panel_v1",
@@ -201,7 +202,7 @@ private fun buildDetectorBundle(appContext: Context): DetectorBundle {
         )
         activeIds.add("panel_v1")
     }
-    loadYoloDetectorIfAvailable(appContext, MANGA_PANEL_MODEL_ASSET, "panel")?.let { model ->
+    loadYoloDetectorIfAvailable(appContext, MANGA_PANEL_MODEL_ASSET, listOf("panel", "bubble"))?.let { model ->
         entries.add(
             EnsembleComicObjectDetector.ModelEntry(
                 id = "manga_panel_yolo26n",
@@ -215,7 +216,7 @@ private fun buildDetectorBundle(appContext: Context): DetectorBundle {
     }
 
     // 2) Detectores de globos (YOLO general + YOLOv4 Seeneva)
-    loadYoloDetectorIfAvailable(appContext, BUBBLE_MODEL_ASSET, "bubble")?.let { model ->
+    loadYoloDetectorIfAvailable(appContext, BUBBLE_MODEL_ASSET, listOf("bubble"))?.let { model ->
         entries.add(
             EnsembleComicObjectDetector.ModelEntry(
                 id = "bubble_v1",
@@ -226,6 +227,18 @@ private fun buildDetectorBundle(appContext: Context): DetectorBundle {
             )
         )
         activeIds.add("bubble_v1")
+    }
+    loadYoloDetectorIfAvailable(appContext, BUBBLE_V2_MODEL_ASSET, listOf("bubble"))?.let { model ->
+        entries.add(
+            EnsembleComicObjectDetector.ModelEntry(
+                id = "bubble_v2",
+                detector = model,
+                allowedLabels = setOf("bubble"),
+                ltrWeight = 1.20f,
+                rtlWeight = 1.15f
+            )
+        )
+        activeIds.add("bubble_v2")
     }
     loadYoloV4BubbleDetectorIfAvailable(appContext, SEENEva_BUBBLE_MODEL_ASSET)?.let { model ->
         entries.add(
@@ -283,14 +296,14 @@ private fun buildDetectorBundle(appContext: Context): DetectorBundle {
 private fun loadYoloDetectorIfAvailable(
     appContext: Context,
     assetName: String,
-    label: String
+    labels: List<String>
 ): ComicObjectDetector? {
     if (!appContext.hasAsset(assetName)) {
         Log.i(LOG_TAG, "Modelo opcional $assetName no presente en assets/")
         return null
     }
     return try {
-        TfliteComicObjectDetector.fromAsset(appContext, assetName, labels = listOf(label))
+        TfliteComicObjectDetector.fromAsset(appContext, assetName, labels = labels)
     } catch (e: Exception) {
         Log.w(LOG_TAG, "Error cargando $assetName: ${e.message}")
         null
