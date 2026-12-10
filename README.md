@@ -71,3 +71,16 @@ Contrato: entrada `[1,H,W,3]`; una salida `[1,4+C,N]` o `[1,N,4+C]`; clases en e
   - Tipado explícito de `scaleSpec: AnimationSpec<Float>` y `panSpec: AnimationSpec<Offset>` en `WebtoonReaderView.kt` para resolver la inferencia genérica de `snap()` y `spring(...)`.
 - **Modo Webtoon refinado:** Restablecimiento automático del zoom libre al saltar de página desde el scrubber o cambiar de cómic, paneo horizontal sin fricción con el scroll vertical del `LazyColumn`, e indicador flotante interactivo de velocidad cuando el auto-scroll está activo con el HUD oculto.
 - **Estantería con búsqueda rápida:** Filtro instantáneo por título o formato cuando la colección supera los 4 títulos.
+
+## Inmersión (estilo motion manga)
+- **Fondo adaptativo:** el fondo hace crossfade a negro/blanco según la luminancia (mediana) del perímetro de la viñeta activa.
+- **Desenfoque por GPU cacheado:** el `RenderEffect` se crea una vez y solo se anima el alpha (sin recalcular el blur por frame).
+- **Micro-paneo:** viñetas > 2:1 sin globos se acercan y se deslizan desde el punto de entrada de lectura (RTL: derecha) al extremo opuesto.
+- **Sin distracciones:** barras del sistema e indicadores de progreso ocultos mientras se avanza (se ven con el HUD).
+- **Muestreo nativo:** regiones de hasta ~2 MP (globos) se decodifican con `inSampleSize = 1`.
+- Todo se desactiva con "Modo inmersivo" en los ajustes (los comportamientos no encajan igual en todos los cómics).
+
+## Posproceso y tests
+- `LocalPageVisionAnalyzer.refineDetections` usa `ComicDetectionRefiner` y `SilentPanelBubbleRescuer` (con respaldo a las detecciones originales si fallan).
+- `ReadingOrderSorter`: globos por IoA (>= 60% = pertenencia) y degradación a página completa en composiciones conflictivas.
+- Tests: `ReadingOrderSorterTest` (JVM pura) y `ComicDetectionRefinerTest` (Robolectric por `RectF`). Se ejecutan con `./gradlew testDebugUnitTest`.

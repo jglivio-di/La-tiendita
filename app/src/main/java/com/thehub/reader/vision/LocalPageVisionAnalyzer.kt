@@ -1,6 +1,8 @@
 package com.thehub.reader.vision
 
 import android.graphics.Bitmap
+import android.util.Log
+import android.graphics.RectF
 import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asAndroidBitmap
@@ -44,7 +46,9 @@ class LocalPageVisionAnalyzer(
     private val minPanelConfidence: Float = 0.45f,
     private val minBubbleConfidence: Float = 0.56f,
     /** Con OCR activo, un globo sin texto (con contorno real cerrado) se acepta con alta confianza. */
-    private val minConfidenceWithoutText: Float = 0.72f
+    private val minConfidenceWithoutText: Float = 0.72f,
+    /** Dirección de lectura vigente (el refinador la usa para expandir viñetas con globos huérfanos). */
+    private val isRtlProvider: () -> Boolean = { false }
 ) : PageVisionAnalyzer, Closeable {
 
     private data class BubbleCandidate(
@@ -62,7 +66,9 @@ class LocalPageVisionAnalyzer(
         bitmap: ImageBitmap
     ): Pair<List<DetectedPanel>, List<DetectedBubble>> {
         val androidBitmap = bitmap.asAndroidBitmap()
-        val rawDetections = detector.detectObjects(androidBitmap)
+        val detected = detector.detectObjects(androidBitmap)
+        // Posproceso espacial (cartelas, viñetas partidas, globos huérfanos) + rescate de viñetas mudas
+        val rawDetections = refineDetections(androidBitmap, detected)
 
         val panels = rawDetections
             .filter { it.label.equals("panel", ignoreCase = true) && it.confidence >= minPanelConfidence }
@@ -150,6 +156,54 @@ class LocalPageVisionAnalyzer(
 
         return panels to bubbles
     }
+
+    /**
+     * Refina las detecciones crudas con [ComicDetectionRefiner] y rescata globos de viñetas mudas con
+     * [SilentPanelBubbleRescuer]. Si algo falla se devuelven las detecciones originales: el posproceso
+     * nunca debe impedir abrir una página.
+     */
+    private suspend fun refineDetections(bitmap: Bitmap, raw: List<RawObjectDetection>): List<RawObjectDetection> {
+        if (raw.isEmpty()) return raw
+        return try {
+            val w = bitmap.width.toFloat()
+            val h = bitmap.height.toFloat()
+            val boxes = raw.mapNotNull { det ->
+                val label = det.label.lowercase()
+                if (label != "panel" && label != "bubble") return@mapNotNull null
+                val r = det.normalizedBox.clampUnit()
+                DetectionBox(RectF(r.left * w, r.top * h, r.right * w, r.bottom * h), label, det.confidence)
+            }
+            val primary = boxes.filter {
+                it.score >= (if (it.label == "panel") minPanelConfidence else minBubbleConfidence)
+            }
+            var refined = ComicDetectionRefiner.refine(primary, w, h, isRtlProvider())
+            if (ocrEngine != null) {
+                refined = SilentPanelBubbleRescuer.rescueSuspend(refined, boxes) { rect ->
+                    extractBubbleText(bitmap, Rect(rect.left / w, rect.top / h, rect.right / w, rect.bottom / h).clampUnit())
+                        ?: ""
+                }
+            }
+            val out = ArrayList<RawObjectDetection>()
+            refined.panels.forEach { out += RawObjectDetection(label = "panel", confidence = it.score, normalizedBox = it.rect.toNormalized(w, h)) }
+            // Los globos rescatados ya fueron validados por OCR: no se descartan por confianza intermedia
+            refined.bubbles.forEach {
+                out += RawObjectDetection(
+                    label = "bubble",
+                    confidence = maxOf(it.score, minBubbleConfidence),
+                    normalizedBox = it.rect.toNormalized(w, h)
+                )
+            }
+            out
+        } catch (e: CancellationException) {
+            throw e
+        } catch (t: Throwable) {
+            Log.w("PageVisionAnalyzer", "Refinador falló; se usan las detecciones originales", t)
+            raw
+        }
+    }
+
+    private fun RectF.toNormalized(w: Float, h: Float): Rect =
+        Rect(left / w, top / h, right / w, bottom / h).clampUnit()
 
     private fun polygonBounds(polygon: List<RawPoint>, fallback: Rect): Rect {
         var minX = 1f

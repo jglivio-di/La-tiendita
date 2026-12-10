@@ -47,7 +47,8 @@ class ReaderPreferences(context: Context) {
             bubbleMaxZoom = sp.getFloat(KEY_BUBBLE_MAX_ZOOM, 2.15f).coerceIn(1.3f, 2.6f),
             readerBrightness = sp.getFloat(KEY_READER_BRIGHTNESS, -1f),
             reduceMotion = reduceMotion,
-            webtoonPageGapDp = sp.getFloat(KEY_WEBTOON_PAGE_GAP, 0f).coerceIn(0f, 24f)
+            webtoonPageGapDp = sp.getFloat(KEY_WEBTOON_PAGE_GAP, 0f).coerceIn(0f, 24f),
+            immersiveMode = sp.getBoolean(KEY_IMMERSIVE, true)
         )
     }
 
@@ -60,6 +61,7 @@ class ReaderPreferences(context: Context) {
             .putFloat(KEY_READER_BRIGHTNESS, settings.readerBrightness)
             .putBoolean(KEY_REDUCE_MOTION, settings.reduceMotion)
             .putFloat(KEY_WEBTOON_PAGE_GAP, settings.webtoonPageGapDp.coerceIn(0f, 24f))
+            .putBoolean(KEY_IMMERSIVE, settings.immersiveMode)
             .apply()
     }
 
@@ -91,5 +93,6 @@ class ReaderPreferences(context: Context) {
         const val KEY_BUBBLE_MAX_ZOOM = "bubble_max_zoom"
         const val KEY_READER_BRIGHTNESS = "reader_brightness"
         const val KEY_WEBTOON_PAGE_GAP = "webtoon_page_gap"
+        const val KEY_IMMERSIVE = "immersive_mode"
     }
 }

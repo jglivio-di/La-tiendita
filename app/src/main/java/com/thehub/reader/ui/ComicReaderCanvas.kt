@@ -1,6 +1,7 @@
 package com.thehub.reader.ui
 
 import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.AnimationSpec
 import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.animateFloatAsState
@@ -188,6 +189,50 @@ fun computeCenteredCameraTransform(
     return safeZoom to pan
 }
 
+private class MicroPan(val scale: Float, val startOffset: Offset, val endOffset: Offset, val durationMs: Int)
+
+private fun computeMicroPan(
+    containerSize: Size,
+    imageRect: Rect,
+    step: CameraStep,
+    enabled: Boolean,
+    rtl: Boolean
+): MicroPan? {
+    if (!enabled || containerSize.width <= 0f || containerSize.height <= 0f || imageRect.isEmpty) return null
+    val panel = step as? CameraStep.PanelFocus ?: return null
+    if (panel.hasBubbles) return null          // con diálogos se mantiene el encuadre de viñeta -> globos
+    val r = panel.normalizedBounds.toContainerRect(imageRect)
+    if (r.width <= 1f || r.height <= 1f) return null
+    val aspect = r.width / r.height
+    val horizontal = aspect > 2f
+    val vertical = aspect < 0.5f
+    if (!horizontal && !vertical) return null
+
+    val cw = containerSize.width
+    val ch = containerSize.height
+    val z = (if (horizontal) maxOf(0.92f * cw / r.width, 0.42f * ch / r.height)
+    else maxOf(0.92f * ch / r.height, 0.80f * cw / r.width)).coerceIn(1.1f, 4.5f)
+    if (horizontal && r.width * z <= cw * 1.05f) return null
+    if (vertical && r.height * z <= ch * 1.05f) return null
+
+    val halfW = cw / (2f * z)
+    val halfH = ch / (2f * z)
+    val (p0, p1) = if (horizontal) {
+        val y = r.center.y
+        // LTR entra por la izquierda; RTL (manga) por la derecha
+        val xa = if (rtl) r.right - halfW else r.left + halfW
+        val xb = if (rtl) r.left + halfW else r.right - halfW
+        Offset(xa, y) to Offset(xb, y)
+    } else {
+        Offset(r.center.x, r.top + halfH) to Offset(r.center.x, r.bottom - halfH)
+    }
+    val travel = (p1 - p0).getDistance() * z
+    if (travel < 0.25f * minOf(cw, ch)) return null
+    val c = Offset(cw / 2f, ch / 2f)
+    fun offsetFor(p: Offset) = Offset((c.x - p.x) * z, (c.y - p.y) * z)
+    return MicroPan(z, offsetFor(p0), offsetFor(p1), (1800 + travel * 1.4f).toInt().coerceIn(1800, 4200))
+}
+
 @Composable
 fun ComicReaderCanvas(
     pageBitmap: ImageBitmap,
@@ -243,7 +288,7 @@ fun ComicReaderCanvas(
 
     val isPausedByPinch = state.mode is ReaderMode.FreePinchPaused
 
-    val (guidedScale, guidedOffset) = remember(containerSize, imageRect, state.steps, state.currentStep) {
+    val (baseGuidedScale, baseGuidedOffset) = remember(containerSize, imageRect, state.steps, state.currentStep) {
         when (val step = state.currentStep) {
             CameraStep.FullPage -> 1f to Offset.Zero
             is CameraStep.PanelFocus -> computeCenteredCameraTransform(
@@ -272,6 +317,28 @@ fun ComicReaderCanvas(
             }
         }
     }
+
+    // Micro-paneo: viñeta muy alargada (> 2:1) sin globos. En vez de alejar la cámara hasta achicar el
+    // dibujo, se acerca y se desliza suavemente del punto de entrada de lectura al extremo opuesto.
+    val microPan = remember(containerSize, imageRect, state.currentStep, state.settings.immersiveMode, state.settings.reduceMotion, state.direction) {
+        computeMicroPan(
+            containerSize = containerSize,
+            imageRect = imageRect,
+            step = state.currentStep,
+            enabled = state.settings.immersiveMode && !state.settings.reduceMotion,
+            rtl = state.direction == ReadingDirection.RTL
+        )
+    }
+    val microProgress = remember { Animatable(0f) }
+    LaunchedEffect(microPan, state.pageIndex) {
+        microProgress.snapTo(0f)
+        val mp = microPan ?: return@LaunchedEffect
+        delay(520) // deja que la cámara llegue al encuadre de entrada
+        microProgress.animateTo(1f, tween(mp.durationMs, easing = FastOutSlowInEasing))
+    }
+    val guidedScale = microPan?.scale ?: baseGuidedScale
+    val guidedOffset = microPan?.startOffset ?: baseGuidedOffset
+    val microDelta = if (microPan != null) microPan.endOffset - microPan.startOffset else Offset.Zero
 
     val rawTargetScale = if (isPausedByPinch) manualScale else guidedScale
     val rawTargetOffset = if (isPausedByPinch) manualPan else guidedOffset
@@ -503,8 +570,9 @@ fun ComicReaderCanvas(
                 val activeOffset = if (isPausedByPinch) manualPan else animatedOffsetState.value
                 scaleX = activeScale
                 scaleY = activeScale
-                translationX = activeOffset.x
-                translationY = activeOffset.y
+                val micro = if (isPausedByPinch) 0f else microProgress.value
+                translationX = activeOffset.x + microDelta.x * micro
+                translationY = activeOffset.y + microDelta.y * micro
             }
     ) {
         ComicPageWithBubbleContour(
@@ -619,15 +687,8 @@ fun ComicPageWithBubbleContour(
     }
 
     Box(modifier = modifier.fillMaxSize()) {
-        // 1) Página base con blur dinámico (sin recomposiciones por frame)
-        Box(
-            modifier = Modifier
-                .fillMaxSize()
-                .graphicsLayer {
-                    val radius = settings.blurRadiusDp.dp.toPx() * focusAmountState.value
-                    renderEffect = if (radius > 0.5f) BlurEffect(radius, radius, TileMode.Clamp) else null
-                }
-        ) {
+        // 1) Página nítida (+ parche HD cuando no hay foco)
+        Box(modifier = Modifier.fillMaxSize()) {
             Image(
                 bitmap = pageBitmap,
                 contentDescription = null,
@@ -643,6 +704,26 @@ fun ComicPageWithBubbleContour(
                 )
             }
         }
+
+        // 2) Copia desenfocada por GPU. El RenderEffect se crea UNA sola vez (por radio) y solo se
+        //    anima el alpha: el blur queda cacheado en la capa y no se recalcula en cada frame.
+        val blurPx = with(LocalDensity.current) { settings.blurRadiusDp.dp.toPx() }
+        val blurEffect = remember(blurPx) {
+            if (blurPx > 0.5f) BlurEffect(blurPx, blurPx, TileMode.Clamp) else null
+        }
+        Image(
+            bitmap = pageBitmap,
+            contentDescription = null,
+            contentScale = ContentScale.Fit,
+            filterQuality = FilterQuality.High,
+            modifier = Modifier
+                .fillMaxSize()
+                .graphicsLayer {
+                    val a = focusAmountState.value
+                    alpha = a
+                    renderEffect = if (a > 0.01f) blurEffect else null
+                }
+        )
 
         if (!imageRect.isEmpty) {
             Canvas(modifier = Modifier.fillMaxSize()) {

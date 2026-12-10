@@ -5,6 +5,10 @@ plugins {
 }
 
 android {
+    testOptions {
+        // Robolectric necesita los recursos de Android para los tests que usan RectF/Bitmap
+        unitTests.isIncludeAndroidResources = true
+    }
     namespace = "com.thehub.reader"
     compileSdk = 35
 
@@ -86,4 +90,6 @@ dependencies {
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-play-services:1.8.1")
 
     debugImplementation("androidx.compose.ui:ui-tooling")
+    testImplementation("junit:junit:4.13.2")
+    testImplementation("org.robolectric:robolectric:4.13")
 }

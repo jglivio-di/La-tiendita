@@ -49,6 +49,11 @@ import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.Dispatchers
+import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.animateColorAsState
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.Slider
@@ -186,10 +191,28 @@ fun ComicReaderScreen(
         }
     }
 
+    // Modo inmersivo: fondo que hace crossfade a negro/blanco según la luminancia del borde de la región
+    val immersive = state.settings.immersiveMode && !isWebtoon
+    var bgLuma by remember { mutableFloatStateOf(-1f) }
+    LaunchedEffect(state.pageBitmap, state.currentStep, state.steps, immersive) {
+        bgLuma = if (immersive) {
+            withContext(Dispatchers.Default) {
+                AdaptiveBackground.sampleLuminance(state.pageBitmap, state.steps, state.currentStep)
+            }
+        } else {
+            -1f
+        }
+    }
+    val adaptiveBg by animateColorAsState(
+        targetValue = if (bgLuma < 0f) LaTienditaColors.CanvasBackground else AdaptiveBackground.colorFor(bgLuma),
+        animationSpec = tween(durationMillis = if (state.settings.reduceMotion) 0 else 450),
+        label = "adaptiveBackground"
+    )
+
     Box(
         modifier = modifier
             .fillMaxSize()
-            .background(LaTienditaColors.CanvasBackground)
+            .background(adaptiveBg)
     ) {
         if (isWebtoon) {
             WebtoonReaderView(
@@ -225,8 +248,8 @@ fun ComicReaderScreen(
             }
         }
 
-        // Indicador sutil de progreso superior
-        if (state.totalPages > 1) {
+        // Indicador sutil de progreso superior (en modo inmersivo solo con el HUD visible)
+        if (state.totalPages > 1 && (!immersive || state.showHud)) {
             LinearProgressIndicator(
                 progress = { (state.pageIndex + 1f) / state.totalPages },
                 modifier = Modifier
@@ -335,7 +358,7 @@ fun ComicReaderScreen(
         val autoPlayState = state.mode as? ReaderMode.AutoPlay
         if (autoPlayState != null) {
             if (!isWebtoon) {
-                LinearProgressIndicator(
+                if (!immersive || state.showHud) LinearProgressIndicator(
                     progress = { autoPlayState.progress },
                     modifier = Modifier
                         .align(Alignment.BottomCenter)
@@ -823,6 +846,25 @@ private fun ReaderSettingsSheet(
                     range = 1.4f..2.5f,
                     onValueChange = { v -> onUpdateSettings { it.copy(bubbleMaxZoom = v) } }
                 )
+            }
+
+            // Modo inmersivo
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = "Modo inmersivo (fondo adaptativo, micro-paneo)",
+                    style = MaterialTheme.typography.bodyMedium,
+                    modifier = Modifier.weight(1f)
+                )
+                TextButton(
+                    onClick = { onUpdateSettings { it.copy(immersiveMode = !it.immersiveMode) } },
+                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)
+                ) {
+                    Text(if (settings.immersiveMode) "Activado" else "Desactivado")
+                }
             }
 
             // Brillo independiente

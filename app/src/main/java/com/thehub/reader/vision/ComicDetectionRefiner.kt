@@ -1,4 +1,4 @@
-package com.latiendita.vision.postprocess
+package com.thehub.reader.vision
 
 import android.graphics.RectF
 import kotlin.math.hypot

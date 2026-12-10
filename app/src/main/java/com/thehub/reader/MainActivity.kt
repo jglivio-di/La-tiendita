@@ -65,11 +65,12 @@ class MainActivity : ComponentActivity() {
                         val decoratedAnalyzer = CachedPageVisionAnalyzer(
                             delegate = LocalPageVisionAnalyzer(
                                 detector = detectorBundle.detector,
-                                ocrEngine = MlKitBubbleOcrEngine()
+                                ocrEngine = MlKitBubbleOcrEngine(),
+                                isRtlProvider = { activeDirection == ReadingDirection.RTL }
                             ),
                             diskCache = diskCache,
                             fingerprintProvider = { activeFingerprint },
-                            detectorSignature = detectorBundle.signature,
+                            detectorSignature = detectorBundle.signature + "+refiner1", // invalida cachés previas al refinador,
                             directionProvider = { activeDirection }
                         )
 

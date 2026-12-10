@@ -113,6 +113,23 @@ class HighResRegionRenderer(context: Context? = null) {
         normalizedRect: Rect,
         targetWidthPx: Int,
         targetHeightPx: Int
+    ): HighResPatch? = try {
+        renderRegionUnsafe(sourceId, pageIndex, source, normalizedRect, targetWidthPx, targetHeightPx)
+    } catch (e: kotlinx.coroutines.CancellationException) {
+        throw e
+    } catch (t: Throwable) {
+        // Archivo cerrado, entrada ilegible, OOM al decodificar...: se devuelve null (sin parche HD)
+        android.util.Log.w("HighResRegionRenderer", "No se pudo renderizar la región", t)
+        null
+    }
+
+    private suspend fun renderRegionUnsafe(
+        sourceId: String,
+        pageIndex: Int,
+        source: Any,
+        normalizedRect: Rect,
+        targetWidthPx: Int,
+        targetHeightPx: Int
     ): HighResPatch? = withContext(Dispatchers.IO) {
         val clamped = Rect(
             left = normalizedRect.left.coerceIn(0f, 0.99f),
@@ -159,6 +176,9 @@ class HighResRegionRenderer(context: Context? = null) {
         while (regionW / (sample * 2) >= reqW && regionH / (sample * 2) >= reqH) {
             sample *= 2
         }
+        // Región chica (globo de texto en punch-in): muestreo nativo 1:1 para que la tipografía
+        // conserve bordes limpios; el costo es bajo porque se decodifica muy poca superficie.
+        if (regionW.toLong() * regionH <= NATIVE_SAMPLE_MAX_PIXELS) sample = 1
 
         val exactRect = Rect(
             left = srcLeft.toFloat() / meta.width,
@@ -230,3 +250,6 @@ class HighResRegionRenderer(context: Context? = null) {
         }
     }.getOrNull()
 }
+
+/** Regiones de hasta ~2 MP (p. ej. un globo) se decodifican siempre con inSampleSize = 1. */
+private const val NATIVE_SAMPLE_MAX_PIXELS = 2_000_000L

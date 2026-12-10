@@ -74,10 +74,12 @@ object ReadingOrderSorter {
     ): OrderedPageLayout {
         val strategy = strategyFor(direction)
         val isDoubleSpread = pageAspectRatio >= 1.15f
-        val basePanels = if (rawPanels.isEmpty() && rawBubbles.isNotEmpty()) {
+        // Composición conflictiva (splash con sub-viñetas encimadas): se degrada a página completa
+        val sanePanels = if (isConflictingLayout(rawPanels)) emptyList() else rawPanels
+        val basePanels = if (sanePanels.isEmpty() && rawBubbles.isNotEmpty()) {
             listOf(fullPagePanel())
         } else {
-            rawPanels
+            sanePanels
         }
 
         val spreadPanels = if (isDoubleSpread) {
@@ -403,24 +405,40 @@ object ReadingOrderSorter {
         return sortedBands.flatMap { band -> strategy.sortBubbleBand(band) }
     }
 
+    /**
+     * Padre-hijo por Intersection over Area (IoA) del GLOBO: la viñeta que contiene la mayor parte del
+     * globo es su padre (>= 60% = pertenencia clara). Si cruza dos viñetas gana la de mayor IoA y, en
+     * empate, la más chica; la cámara luego encuadra viñeta + globo, así que no se corta por la mitad.
+     */
     private fun findBestPanelForBubble(
         bubble: DetectedBubble,
         panels: List<DetectedPanel>
     ): DetectedPanel? {
         if (panels.isEmpty()) return null
-        val center = bubble.bounds.center
+        val bubbleArea = (bubble.bounds.width * bubble.bounds.height).coerceAtLeast(1e-6f)
+        val scored = panels.map { it to intersectionArea(bubble.bounds, it.bounds) / bubbleArea }
+        val best = scored.maxOf { it.second }
+        if (best > 0f) {
+            return scored
+                .filter { it.second >= best - 0.02f }
+                .minByOrNull { it.first.bounds.width * it.first.bounds.height }
+                ?.first
+        }
+        // Respaldo: la viñeta más cercana (antes el globo se descartaba en silencio)
+        return panels.minByOrNull { distanceToRect(bubble.bounds.center, it.bounds) }
+    }
 
-        panels.filter { containsPoint(it, center) }
-            .minByOrNull { it.bounds.width * it.bounds.height }
-            ?.let { return it }
-
-        panels
-            .map { panel -> panel to intersectionArea(bubble.bounds, panel.bounds) }
-            .filter { (_, area) -> area > 0f }
-            .maxByOrNull { (_, area) -> area }
-            ?.let { return it.first }
-
-        return panels.minByOrNull { distanceToRect(center, it.bounds) }
+    /** Una "viñeta" que cubre >85% de la página y contiene >= 3 sub-viñetas: composición incoherente. */
+    private fun isConflictingLayout(panels: List<DetectedPanel>): Boolean {
+        if (panels.size < 4) return false
+        return panels
+            .filter { it.bounds.width * it.bounds.height > 0.85f }
+            .any { big ->
+                panels.count {
+                    it !== big && big.bounds.contains(it.bounds.center) &&
+                        it.bounds.width * it.bounds.height < 0.5f
+                } >= 3
+            }
     }
 
     private fun containsPoint(panel: DetectedPanel, p: Offset): Boolean =

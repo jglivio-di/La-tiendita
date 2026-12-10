@@ -134,7 +134,7 @@ class EnsembleComicObjectDetector(
                             }
                     } catch (e: CancellationException) {
                         throw e
-                    } catch (e: Exception) {
+                    } catch (e: Throwable) {
                         Log.w(TAG, "Detector ${entry.id} falló en página; continuando con el resto", e)
                         emptyList()
                     }

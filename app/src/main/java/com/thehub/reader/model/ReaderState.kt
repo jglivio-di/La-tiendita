@@ -42,7 +42,9 @@ data class ReaderSettings(
     val readerBrightness: Float = -1f,
     val reduceMotion: Boolean = false,
     /** Separación vertical entre páginas en modo Webtoon (0 dp = tira continua sin cortes). */
-    val webtoonPageGapDp: Float = 0f
+    val webtoonPageGapDp: Float = 0f,
+    /** Fondo adaptativo, micro-paneo y barras ocultas durante la lectura (estilo motion manga). */
+    val immersiveMode: Boolean = true
 )
 
 enum class AppScreen { LIBRARY, READER }
