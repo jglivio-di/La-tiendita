@@ -25,6 +25,8 @@ import com.thehub.reader.render.HighResRegionCapableSource
 import com.thehub.reader.render.HighResRegionRenderer
 import com.thehub.reader.source.DemoSampleComicSource
 import com.thehub.reader.vision.CachedPageVisionAnalyzer
+import com.thehub.reader.vision.ComicStyleProfiler
+import com.thehub.reader.vision.ComicVisualProfile
 import com.thehub.reader.vision.ReadingOrderSorter
 import com.thehub.reader.vision.VisionDiskCache
 import kotlinx.coroutines.CancellationException
@@ -68,7 +70,8 @@ class ReaderViewModel(
     private val visionDiskCache: VisionDiskCache? = null,
     appContext: Context? = null,
     private val onSourceChanged: ((String) -> Unit)? = null,
-    private val onDirectionChanged: ((ReadingDirection) -> Unit)? = null
+    private val onDirectionChanged: ((ReadingDirection) -> Unit)? = null,
+    private val onVisualProfileChanged: ((ComicVisualProfile) -> Unit)? = null
 ) : ViewModel() {
 
     private var pageSource: ComicPageSource = initialSource
@@ -118,9 +121,11 @@ class ReaderViewModel(
     private val webtoonBitmapCache = LruCache<Int, ImageBitmap>(7)
     private val pageAspectRatios = ConcurrentHashMap<Int, Float>()
     private val thumbnailCache = LruCache<Int, ImageBitmap>(16)
+    private val visualProfileCache = ConcurrentHashMap<String, ComicVisualProfile>()
 
     private var loadJob: Job? = null
     private var openJob: Job? = null
+    private var profileJob: Job? = null
     private var prefetchJob: Job? = null
     private var webtoonPrefetchJob: Job? = null
     private var webtoonSaveJob: Job? = null
@@ -158,8 +163,14 @@ class ReaderViewModel(
                 val source = loader { status ->
                     _uiState.update { s -> s.copy(openingStatusText = status) }
                 }
+                _uiState.update { it.copy(openingStatusText = "Analizando estilo visual...") }
+                val precomputedProfile = getOrComputeVisualProfile(source)
                 activeUriString = uriString
-                setComicSource(source, persistToLibrary = uriString.isNotBlank())
+                setComicSource(
+                    source,
+                    persistToLibrary = uriString.isNotBlank(),
+                    precomputedProfile = precomputedProfile
+                )
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
@@ -174,7 +185,20 @@ class ReaderViewModel(
         }
     }
 
-    fun setComicSource(newSource: ComicPageSource, persistToLibrary: Boolean = false) {
+    private suspend fun getOrComputeVisualProfile(source: ComicPageSource): ComicVisualProfile {
+        visualProfileCache[source.fingerprint]?.let { return it }
+        val computed = runCatching { ComicStyleProfiler.profile(source) }
+            .getOrDefault(ComicVisualProfile.DEFAULT)
+        visualProfileCache[source.fingerprint] = computed
+        return computed
+    }
+
+    fun setComicSource(
+        newSource: ComicPageSource,
+        persistToLibrary: Boolean = false,
+        precomputedProfile: ComicVisualProfile? = null
+    ) {
+        profileJob?.cancel()
         loadJob?.cancel()
         prefetchJob?.cancel()
         webtoonPrefetchJob?.cancel()
@@ -246,7 +270,29 @@ class ReaderViewModel(
             }
         }
 
-        if (savedViewMode == ViewStyleMode.WEBTOON) {
+        val cachedProfile = precomputedProfile ?: visualProfileCache[newSource.fingerprint]
+        if (cachedProfile != null) {
+            applyVisualProfile(newSource, cachedProfile)
+            startInitialPageLoad(savedViewMode, startPage, startStep)
+        } else {
+            profileJob = viewModelScope.launch(errorHandler) {
+                val detected = getOrComputeVisualProfile(newSource)
+                if (pageSource === newSource) {
+                    applyVisualProfile(newSource, detected)
+                    startInitialPageLoad(savedViewMode, startPage, startStep)
+                }
+            }
+        }
+    }
+
+    private fun applyVisualProfile(source: ComicPageSource, profile: ComicVisualProfile) {
+        Log.i("TheHub", "Perfil visual [${source.title}]: ${profile.summaryLabel} (${profile.cacheTag})")
+        onVisualProfileChanged?.invoke(profile)
+        _uiState.update { it.copy(visualProfile = profile) }
+    }
+
+    private fun startInitialPageLoad(viewMode: ViewStyleMode, startPage: Int, startStep: Int) {
+        if (viewMode == ViewStyleMode.WEBTOON) {
             prefetchWebtoonWindow(startPage)
         } else {
             loadPage(initialPageIndex = startPage, startAtLastStep = false, restoredStepIndex = startStep)
@@ -254,6 +300,7 @@ class ReaderViewModel(
     }
 
     fun onBackToLibrary() {
+        profileJob?.cancel()
         loadJob?.cancel()
         prefetchJob?.cancel()
         webtoonPrefetchJob?.cancel()

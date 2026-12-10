@@ -31,6 +31,7 @@ import com.thehub.reader.ui.LibraryHubScreen
 import com.thehub.reader.ui.theme.LaTienditaTheme
 import com.thehub.reader.viewmodel.ReaderViewModel
 import com.thehub.reader.vision.CachedPageVisionAnalyzer
+import com.thehub.reader.vision.ComicVisualProfile
 import com.thehub.reader.vision.ComicObjectDetector
 import com.thehub.reader.vision.EnsembleComicObjectDetector
 import com.thehub.reader.vision.HeuristicComicObjectDetector
@@ -61,16 +62,18 @@ class MainActivity : ComponentActivity() {
 
                         var activeFingerprint = "demo_la_tiendita_v1"
                         var activeDirection = ReadingDirection.LTR
+                        var activeVisualProfile = ComicVisualProfile.DEFAULT
 
                         val decoratedAnalyzer = CachedPageVisionAnalyzer(
                             delegate = LocalPageVisionAnalyzer(
                                 detector = detectorBundle.detector,
                                 ocrEngine = MlKitBubbleOcrEngine(),
-                                isRtlProvider = { activeDirection == ReadingDirection.RTL }
+                                isRtlProvider = { activeDirection == ReadingDirection.RTL },
+                                visualProfileProvider = { activeVisualProfile }
                             ),
                             diskCache = diskCache,
-                            fingerprintProvider = { activeFingerprint },
-                            detectorSignature = detectorBundle.signature + "+refiner1", // invalida cachés previas al refinador,
+                            fingerprintProvider = { "${activeFingerprint}__${activeVisualProfile.cacheTag}" },
+                            detectorSignature = detectorBundle.signature + "+refiner2",
                             directionProvider = { activeDirection }
                         )
 
@@ -87,6 +90,10 @@ class MainActivity : ComponentActivity() {
                             onDirectionChanged = { newDir ->
                                 activeDirection = newDir
                                 detectorBundle.ensemble?.activeDirection = newDir
+                            },
+                            onVisualProfileChanged = { newProfile ->
+                                activeVisualProfile = newProfile
+                                detectorBundle.ensemble?.activeVisualProfile = newProfile
                             }
                         )
                     }

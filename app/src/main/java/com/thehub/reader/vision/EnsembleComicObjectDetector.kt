@@ -42,6 +42,9 @@ class EnsembleComicObjectDetector(
     @Volatile
     var activeDirection: ReadingDirection = ReadingDirection.LTR
 
+    @Volatile
+    var activeVisualProfile: ComicVisualProfile = ComicVisualProfile.DEFAULT
+
     private data class WeightedDetection(
         val modelIndex: Int,
         val label: String,
@@ -110,11 +113,12 @@ class EnsembleComicObjectDetector(
     override suspend fun detectObjects(bitmap: Bitmap): List<RawObjectDetection> {
         if (entries.isEmpty()) return emptyList()
         val direction = activeDirection
+        val profile = activeVisualProfile
 
         val perModelDetections: List<List<WeightedDetection>> = coroutineScope {
             entries.mapIndexed { idx, entry ->
                 async {
-                    val weight = entry.weightFor(direction)
+                    val weight = effectiveWeightFor(entry, direction, profile)
                     if (weight <= 0f) return@async emptyList()
                     try {
                         entry.detector.detectObjects(bitmap)
@@ -217,6 +221,27 @@ class EnsembleComicObjectDetector(
         val large = max(areaA, areaB)
         if (small <= 0f || large <= 0f) return false
         return (inter / small) >= containmentThreshold && (small / large) >= 0.40f
+    }
+
+    private fun effectiveWeightFor(
+        entry: ModelEntry,
+        direction: ReadingDirection,
+        profile: ComicVisualProfile
+    ): Float {
+        val base = entry.weightFor(direction)
+        if (base <= 0f) return 0f
+        return when (entry.id) {
+            "manga_panel_yolo26n" -> when {
+                profile.colorMode == ComicColorMode.FULL_COLOR && direction == ReadingDirection.LTR -> 0f
+                profile.colorMode == ComicColorMode.BW_INK -> max(base, 1.28f)
+                else -> base
+            }
+            "panel_v1" -> when {
+                profile.colorMode == ComicColorMode.BW_INK && direction == ReadingDirection.RTL -> base * 0.85f
+                else -> base
+            }
+            else -> base
+        }
     }
 
     private fun iou(a: Rect, b: Rect): Float {

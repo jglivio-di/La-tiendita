@@ -4,6 +4,7 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.graphics.ImageBitmap
 import com.thehub.reader.render.HighResPatch
+import com.thehub.reader.vision.ComicVisualProfile
 
 enum class ReadingDirection { LTR, RTL }
 
@@ -146,6 +147,7 @@ data class PageReaderUiState(
     val scrubberPreviewBitmap: ImageBitmap? = null,
     val isLoadingPage: Boolean = false,
     val direction: ReadingDirection = ReadingDirection.LTR,
+    val visualProfile: ComicVisualProfile = ComicVisualProfile.DEFAULT,
     val viewMode: ViewStyleMode = ViewStyleMode.GUIDED,
     val steps: List<CameraStep> = listOf(CameraStep.FullPage),
     val currentStepIndex: Int = 0,

@@ -48,7 +48,8 @@ class LocalPageVisionAnalyzer(
     /** Con OCR activo, un globo sin texto (con contorno real cerrado) se acepta con alta confianza. */
     private val minConfidenceWithoutText: Float = 0.72f,
     /** Dirección de lectura vigente (el refinador la usa para expandir viñetas con globos huérfanos). */
-    private val isRtlProvider: () -> Boolean = { false }
+    private val isRtlProvider: () -> Boolean = { false },
+    private val visualProfileProvider: () -> ComicVisualProfile = { ComicVisualProfile.DEFAULT }
 ) : PageVisionAnalyzer, Closeable {
 
     private data class BubbleCandidate(
@@ -94,7 +95,8 @@ class LocalPageVisionAnalyzer(
                 val clamped = det.normalizedBox.clampUnit()
                 val contour = BubbleContourExtractor.extractOrganicContourWithMeta(
                     bitmap = androidBitmap,
-                    normalizedBox = clamped
+                    normalizedBox = clamped,
+                    visualProfile = visualProfileProvider()
                 )
                 val effectiveBounds = if (!contour.usedFallback && contour.polygon.size >= 4) {
                     polygonBounds(contour.polygon, clamped)
@@ -335,7 +337,8 @@ object BubbleContourExtractor {
     fun extractOrganicContourWithMeta(
         bitmap: Bitmap,
         normalizedBox: Rect,
-        rayCount: Int = 64
+        rayCount: Int = 64,
+        visualProfile: ComicVisualProfile = ComicVisualProfile.DEFAULT
     ): ContourResult {
         val fallback = ContourResult(normalizedBox.toFallbackEllipse(rayCount), usedFallback = true)
         val bw = bitmap.width
@@ -382,7 +385,10 @@ object BubbleContourExtractor {
         }
         java.util.Arrays.sort(center)
         val whiteRef = center[(centerCount * 0.90f).toInt().coerceAtMost(centerCount - 1)]
-        val whiteThreshold = max(165f, whiteRef - 24f)
+        val isFullColor = visualProfile.colorMode == ComicColorMode.FULL_COLOR
+        val lumaFloor = if (isFullColor) 140f else 165f
+        val lumaDrop = if (isFullColor) 28f else 24f
+        val whiteThreshold = max(lumaFloor, whiteRef - lumaDrop)
         val bright = BooleanArray(n) { g[it] >= whiteThreshold }
 
         // 2. Componente conectada (4-vecinos) que más cubre el centro del box
@@ -454,7 +460,8 @@ object BubbleContourExtractor {
             if (!outside[y * sw + sw - 1]) borderFilled++
         }
         val perimeter = 2 * (sw + sh)
-        if (borderFilled > MAX_LEAK_BORDER * perimeter) return fallback
+        val maxLeakRatio = if (visualProfile.gutterTheme == GutterTheme.DARK_BLEED) 0.32f else MAX_LEAK_BORDER
+        if (borderFilled > maxLeakRatio * perimeter) return fallback
         if (area > 0.85f * n && borderFilled > 0.14f * perimeter) return fallback
 
         // 4. Absorber SOLO el trazo negro de tinta pegado al borde del globo blanco.
