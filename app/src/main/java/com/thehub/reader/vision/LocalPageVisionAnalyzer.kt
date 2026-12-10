@@ -36,7 +36,6 @@ interface BubbleOcrEngine {
 
 private const val OCR_PAD = 0.04f
 private const val MIN_OCR_PAD_PX = 5
-private const val MIN_OCR_PAD_PX = 5
 private const val MIN_BUBBLE_AREA_RATIO = 0.0012f
 private const val MIN_BUBBLE_SIDE_RATIO = 0.020f
 private const val MIN_FALLBACK_OCR_CONFIDENCE = 0.42f
