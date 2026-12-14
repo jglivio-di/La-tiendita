@@ -38,18 +38,18 @@ interface BubbleOcrEngine {
 }
 
 private const val OCR_PAD = 0.04f
-private const val MIN_BUBBLE_AREA_RATIO = 0.0030f   // medido: deja pasar 99% de los globos reales (antes 96%)
-private const val MIN_BUBBLE_SIDE_RATIO = 0.024f
-private const val MIN_FALLBACK_OCR_CONFIDENCE = 0.50f
+private const val MIN_BUBBLE_AREA_RATIO = 0.0040f
+private const val MIN_BUBBLE_SIDE_RATIO = 0.026f
+private const val MIN_FALLBACK_OCR_CONFIDENCE = 0.74f
 private const val MAX_FALLBACK_AREA_RATIO = 0.30f
 
 class LocalPageVisionAnalyzer(
     private val detector: ComicObjectDetector,
     private val ocrEngine: BubbleOcrEngine? = null,
-    private val minPanelConfidence: Float = 0.36f,
-    private val minBubbleConfidence: Float = 0.46f,
+    private val minPanelConfidence: Float = 0.44f,
+    private val minBubbleConfidence: Float = 0.52f,
     /** Con OCR activo, un globo sin texto (con contorno real cerrado) se acepta con alta confianza. */
-    private val minConfidenceWithoutText: Float = 0.62f,
+    private val minConfidenceWithoutText: Float = 0.72f,
     /** Dirección de lectura vigente (el refinador la usa para expandir viñetas con globos huérfanos). */
     private val isRtlProvider: () -> Boolean = { false },
     private val visualProfileProvider: () -> ComicVisualProfile = { ComicVisualProfile.DEFAULT }

@@ -224,8 +224,9 @@ class ReaderViewModel(
         pageSource = newSource
         if (oldSource !== newSource) oldSource.close()
 
+        val resolvedDirection = prefs?.savedDirection(newSource.id) ?: newSource.defaultDirection
         onSourceChanged?.invoke(newSource.fingerprint)
-        onDirectionChanged?.invoke(newSource.defaultDirection)
+        onDirectionChanged?.invoke(resolvedDirection)
         modeState = ReaderModeState.GuidedState
         stepIterator.replaceSteps(listOf(CameraStep.FullPage), preserveIndex = false)
 
@@ -247,7 +248,7 @@ class ReaderViewModel(
                 highResPatch = null,
                 scrubberPreviewPage = null,
                 scrubberPreviewBitmap = null,
-                direction = newSource.defaultDirection,
+                direction = resolvedDirection,
                 viewMode = savedViewMode,
                 steps = stepIterator.allSteps,
                 currentStepIndex = stepIterator.currentIndex,
@@ -782,6 +783,7 @@ class ReaderViewModel(
         } else {
             ReadingDirection.LTR
         }
+        prefs?.saveDirection(pageSource.id, newDirection)
         onDirectionChanged?.invoke(newDirection)
 
         if (activeUriString.isNotBlank() && libraryRepo != null) {
@@ -816,8 +818,15 @@ class ReaderViewModel(
     }
 
     fun onToggleAutoPlay() {
-        modeState = modeState.onToggleAutoPlay(_uiState.value.settings.defaultAutoPlaySpeed)
-        _uiState.update { it.copy(mode = modeState.uiMode) }
+        val prevState = _uiState.value
+        modeState = modeState.onToggleAutoPlay(prevState.settings.defaultAutoPlaySpeed)
+        val turningOn = modeState is ReaderModeState.AutoPlayState
+        _uiState.update { it.copy(mode = modeState.uiMode, isPeekingFullPage = false) }
+        // En modos paginados sin globos (Página / Viñetas), al activar Auto-Play pasamos a Guiado
+        // para que muestre automáticamente viñetas y diálogos con duración OCR.
+        if (turningOn && (prevState.viewMode == ViewStyleMode.FULL_PAGE || prevState.viewMode == ViewStyleMode.PANELS_ONLY)) {
+            onSetViewMode(ViewStyleMode.GUIDED)
+        }
     }
 
     fun onStopAutoPlay() {

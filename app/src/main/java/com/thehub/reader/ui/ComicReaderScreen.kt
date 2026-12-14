@@ -36,6 +36,7 @@ import androidx.compose.material.icons.rounded.Brightness6
 import androidx.compose.material.icons.rounded.BugReport
 import androidx.compose.material.icons.rounded.Fullscreen
 import androidx.compose.material.icons.rounded.FullscreenExit
+import androidx.compose.material.icons.rounded.Menu
 import androidx.compose.material.icons.rounded.Pause
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.SwapHoriz
@@ -287,9 +288,10 @@ fun ComicReaderScreen(
             }
         }
 
-        // Pill de Zoom Libre HD (modos paginados)
+        // Pill de Zoom Libre HD (modos paginados) - tocá aquí o doble tap para salir
         if (!isWebtoon && state.mode is ReaderMode.FreePinchPaused) {
             Surface(
+                onClick = { onResumeFromPinch(false) },
                 modifier = Modifier
                     .align(Alignment.TopCenter)
                     .systemBarsPadding()
@@ -300,13 +302,36 @@ fun ComicReaderScreen(
             ) {
                 Text(
                     text = if (state.highResPatch != null) {
-                        "Zoom HD • Tocá o doble tap para volver"
+                        "Zoom HD • Doble tap o tocá aquí para salir"
                     } else {
-                        "Zoom libre • Tocá o doble tap para volver"
+                        "Zoom libre • Doble tap o tocá aquí para salir"
                     },
                     color = LaTienditaColors.TextPrimary,
                     style = MaterialTheme.typography.labelMedium,
                     modifier = Modifier.padding(horizontal = 14.dp, vertical = 7.dp)
+                )
+            }
+        }
+
+        // Acceso directo discreto al menú / HUD (evita depender solo del tap central)
+        if (!state.showHud && !state.isPeekingFullPage) {
+            Surface(
+                onClick = onToggleHud,
+                shape = RoundedCornerShape(50),
+                color = Color.Black.copy(alpha = 0.42f),
+                border = BorderStroke(1.dp, Color.White.copy(alpha = 0.16f)),
+                modifier = Modifier
+                    .align(Alignment.TopEnd)
+                    .systemBarsPadding()
+                    .padding(top = 12.dp, end = 12.dp)
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.Menu,
+                    contentDescription = "Abrir menú",
+                    tint = Color.White.copy(alpha = 0.85f),
+                    modifier = Modifier
+                        .padding(8.dp)
+                        .size(20.dp)
                 )
             }
         }
@@ -729,7 +754,7 @@ private fun GestureOnboardingBanner(
     } else {
         val leftLabel = if (direction == ReadingDirection.RTL) "← Avanzar" else "← Volver"
         val rightLabel = if (direction == ReadingDirection.RTL) "Volver →" else "Avanzar →"
-        "$leftLabel  ·  Centro: Menú  ·  $rightLabel"
+        "$leftLabel  ·  Deslizá ↕ o botón Menú  ·  $rightLabel"
     }
     Surface(
         onClick = onDismiss,

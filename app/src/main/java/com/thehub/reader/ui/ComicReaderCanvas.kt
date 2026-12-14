@@ -204,8 +204,8 @@ private fun computeMicroPan(
     val r = panel.normalizedBounds.toContainerRect(imageRect)
     if (r.width <= 1f || r.height <= 1f) return null
     val aspect = r.width / r.height
-    val horizontal = aspect > 2f
-    val vertical = aspect < 0.5f
+    val horizontal = aspect > 2f && panel.normalizedBounds.width >= 0.82f
+    val vertical = aspect < 0.5f && panel.normalizedBounds.height >= 0.82f
     if (!horizontal && !vertical) return null
 
     val cw = containerSize.width
@@ -269,9 +269,16 @@ fun ComicReaderCanvas(
     val latestOnAdvance by rememberUpdatedState(onAdvanceStep)
     val latestRequestHd by rememberUpdatedState(onRequestHighResRegion)
 
-    LaunchedEffect(state.pageIndex, state.currentStep, autoSpeed, state.isLoadingPage) {
+    LaunchedEffect(
+        state.pageIndex,
+        state.currentStepIndex,
+        state.currentStep,
+        autoSpeed,
+        state.isLoadingPage,
+        state.isPeekingFullPage
+    ) {
         val speed = autoSpeed ?: return@LaunchedEffect
-        if (state.isLoadingPage) return@LaunchedEffect
+        if (state.isLoadingPage || state.isPeekingFullPage) return@LaunchedEffect
         val totalMs = AutoPlayDurationCalculator.calculateDurationMs(state.currentStep, speed)
         val tickMs = 50L
         var elapsed = 0L
@@ -426,9 +433,9 @@ fun ComicReaderCanvas(
                 if (normRight - normLeft > 0.02f && normBottom - normTop > 0.02f) {
                     latestRequestHd(
                         Rect(normLeft, normTop, normRight, normBottom),
-                        screenW,
-                        screenH,
-                        90L
+                        (screenW * 1.6f).roundToInt(),
+                        (screenH * 1.6f).roundToInt(),
+                        45L
                     )
                 }
             }
@@ -478,18 +485,17 @@ fun ComicReaderCanvas(
 
     val tapHandlerState = rememberUpdatedState<(Offset, IntSize) -> Unit> { tapOffset, size ->
         if (state.showGestureHint) onDismissHint()
+        val isCenterZone = tapOffset.x in (size.width * 0.26f)..(size.width * 0.74f) &&
+            tapOffset.y in (size.height * 0.25f)..(size.height * 0.75f)
         when (modeState.value) {
             is ReaderMode.FreePinchPaused -> {
-                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                manualScale = 1f
-                manualPan = Offset.Zero
-                onResumeFromPinch(false)
+                // En zoom manual, tocar el centro abre/cierra el HUD sin perder el zoom;
+                // para salir del zoom manual se usa doble tap, pellizco hacia afuera o la pill superior.
+                if (isCenterZone) onToggleHud()
             }
             else -> {
-                val isCenterZone = tapOffset.x in (size.width * 0.30f)..(size.width * 0.70f) &&
-                    tapOffset.y in (size.height * 0.28f)..(size.height * 0.72f)
-                val isLeftThird = tapOffset.x < size.width * 0.30f
-                val isRightThird = tapOffset.x > size.width * 0.70f
+                val isLeftThird = tapOffset.x < size.width * 0.26f
+                val isRightThird = tapOffset.x > size.width * 0.74f
 
                 when {
                     isCenterZone -> onToggleHud()
@@ -532,14 +538,15 @@ fun ComicReaderCanvas(
         } else {
             val container = containerState.value
             val imgRect = imageRectState.value
-            val targetZoom = 2.35f
+            val (curScale, curOffset) = cameraState.value
+            val targetZoom = maxOf(2.5f, (curScale * 1.45f).coerceAtMost(MAX_CAMERA_SCALE))
             val center = Offset(container.width / 2f, container.height / 2f)
-            val rel = tapOffset - center
+            val unscaledPoint = center + (tapOffset - center - curOffset) / curScale.coerceAtLeast(0.1f)
             val rawPan = Offset(
-                x = -rel.x * (targetZoom - 1f),
-                y = -rel.y * (targetZoom - 1f)
+                x = (center.x - unscaledPoint.x) * targetZoom,
+                y = (center.y - unscaledPoint.y) * targetZoom
             )
-            val clampedPan = clampCameraOffset(rawPan, targetZoom, container, imgRect, null)
+            val clampedPan = clampCameraOffset(rawPan, targetZoom, container, imgRect)
             manualScale = targetZoom
             manualPan = clampedPan
             onPinchPauseState.value(ManualCameraTransform(targetZoom, clampedPan))
@@ -578,6 +585,12 @@ fun ComicReaderCanvas(
                 onPeekFullPageChange = { peeking ->
                     if (peeking) haptic.performHapticFeedback(HapticFeedbackType.LongPress)
                     onPeekFullPageChange(peeking)
+                },
+                onToggleHudGesture = onToggleHud,
+                onExitPinchGesture = {
+                    manualScale = 1f
+                    manualPan = Offset.Zero
+                    onResumeFromPinch(false)
                 }
             )
             .graphicsLayer {
@@ -783,7 +796,7 @@ fun ComicPageWithBubbleContour(
                 val bw = bubbleRect.width.coerceAtLeast(1f)
                 val bh = bubbleRect.height.coerceAtLeast(1f)
                 val bubbleTargetScale =
-                    min(min(settings.bubbleMaxZoom, 1.8f), min(inset.width * 0.78f / bw, inset.height * 0.78f / bh)).coerceAtLeast(1f)
+                    min(settings.bubbleMaxZoom, min(inset.width * 0.86f / bw, inset.height * 0.86f / bh)).coerceAtLeast(1f)
                 val halfW = bw * bubbleTargetScale / 2f
                 val halfH = bh * bubbleTargetScale / 2f
                 val targetCx = if (inset.width >= 2f * halfW) {
@@ -911,7 +924,7 @@ private fun PopupRegion(
 /** Tope del zoom guiado: la viñeta llena el 88% de la pantalla (antes 2.0x dejaba viñetas angostas diminutas). */
 private const val GUIDED_MAX_ZOOM = 5f
 private const val MIN_CAMERA_SCALE = 1f
-private const val MAX_CAMERA_SCALE = 4f
+private const val MAX_CAMERA_SCALE = 6f
 private const val DOUBLE_TAP_WINDOW_MS = 185L
 private const val PEEK_HOLD_DELAY_MS = 360L
 
@@ -928,7 +941,9 @@ private fun Modifier.readerGestures(
     onDoubleTap: (Offset, IntSize) -> Unit,
     onSwipeNextPage: () -> Unit,
     onSwipePreviousPage: () -> Unit,
-    onPeekFullPageChange: (Boolean) -> Unit
+    onPeekFullPageChange: (Boolean) -> Unit,
+    onToggleHudGesture: () -> Unit,
+    onExitPinchGesture: () -> Unit
 ): Modifier = pointerInput(Unit) {
     val touchSlop = viewConfiguration.touchSlop
     val swipeMinPx = maxOf(touchSlop * 3f, 72.dp.toPx())
@@ -956,7 +971,6 @@ private fun Modifier.readerGestures(
 
         var camScale = 1f
         var camOffset = Offset.Zero
-        var anchorOffset = Offset.Zero
         var cameraReady = false
 
         fun ensureCamera() {
@@ -964,7 +978,6 @@ private fun Modifier.readerGestures(
                 val (s, o) = getCamera()
                 camScale = s
                 camOffset = o
-                anchorOffset = o
                 cameraReady = true
             }
         }
@@ -1005,7 +1018,7 @@ private fun Modifier.readerGestures(
                         camOffset = if (newScale <= 1.001f) {
                             Offset.Zero
                         } else {
-                            clampCameraOffset(raw, newScale, container, getImageRect(), anchorOffset)
+                            clampCameraOffset(raw, newScale, container, getImageRect())
                         }
                         publish()
                     }
@@ -1024,7 +1037,7 @@ private fun Modifier.readerGestures(
                                 ensureCamera()
                                 val moved = camOffset + change.positionChange()
                                 camOffset = clampCameraOffset(
-                                    moved, camScale, getContainer(), getImageRect(), anchorOffset
+                                    moved, camScale, getContainer(), getImageRect()
                                 )
                                 publish()
                             }
@@ -1040,6 +1053,11 @@ private fun Modifier.readerGestures(
             if (peekingByHold) {
                 onPeekFullPageChange(false)
             }
+        }
+
+        if (multiTouch && getMode() is ReaderMode.FreePinchPaused && camScale <= 1.04f) {
+            onExitPinchGesture()
+            return@awaitEachGesture
         }
 
         if (!multiTouch && !peekingByHold) {
@@ -1067,6 +1085,9 @@ private fun Modifier.readerGestures(
                     } else {
                         if (isRtl) onSwipeNextPage() else onSwipePreviousPage()
                     }
+                } else if (kotlin.math.abs(dy) >= swipeMinPx && kotlin.math.abs(dy) > kotlin.math.abs(dx) * 1.35f) {
+                    // Deslizar arriba o abajo abre/oculta el menú sin riesgo de avanzar el cómic por error
+                    onToggleHudGesture()
                 }
             }
         }
@@ -1077,8 +1098,7 @@ private fun clampCameraOffset(
     offset: Offset,
     scale: Float,
     container: Size,
-    image: Rect,
-    anchor: Offset?
+    image: Rect
 ): Offset {
     if (container.width <= 0f || container.height <= 0f || image.isEmpty) return offset
 
@@ -1086,19 +1106,23 @@ private fun clampCameraOffset(
         imgStart: Float,
         imgEnd: Float,
         c: Float,
-        viewport: Float,
-        anchorValue: Float?
+        viewport: Float
     ): ClosedFloatingPointRange<Float> {
         val start = c + (imgStart - c) * scale
         val end = c + (imgEnd - c) * scale
-        val a = -start
-        val b = viewport - end
-        val lo = if (anchorValue != null) minOf(a, b, anchorValue) else minOf(a, b)
-        val hi = if (anchorValue != null) maxOf(a, b, anchorValue) else maxOf(a, b)
-        return lo..hi
+        val scaledLen = end - start
+        return if (scaledLen <= viewport) {
+            // Si el eje aún cabe en pantalla, lo centramos suave sin permitir arrastrar fuera de la vista
+            val centered = (viewport - scaledLen) * 0.5f - (imgStart - c) * scale - c
+            centered..centered
+        } else {
+            val minOff = viewport - end
+            val maxOff = -start
+            minOf(minOff, maxOff)..maxOf(minOff, maxOff)
+        }
     }
 
-    val rx = axisRange(image.left, image.right, container.width / 2f, container.width, anchor?.x)
-    val ry = axisRange(image.top, image.bottom, container.height / 2f, container.height, anchor?.y)
+    val rx = axisRange(image.left, image.right, container.width / 2f, container.width)
+    val ry = axisRange(image.top, image.bottom, container.height / 2f, container.height)
     return Offset(offset.x.coerceIn(rx), offset.y.coerceIn(ry))
 }

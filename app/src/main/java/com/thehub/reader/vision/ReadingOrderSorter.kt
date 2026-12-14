@@ -40,7 +40,7 @@ object LtrComicReadingStrategy : ReadingOrderStrategy {
         row.sortedWith(compareBy<DetectedPanel> { it.bounds.left }.thenBy { it.bounds.top })
 
     override fun sortBubbleBand(band: List<DetectedBubble>): List<DetectedBubble> =
-        band.sortedBy { it.bounds.left }
+        band.sortedWith(compareBy<DetectedBubble> { it.bounds.left }.thenBy { it.bounds.top })
 }
 
 object RtlMangaReadingStrategy : ReadingOrderStrategy {
@@ -53,12 +53,12 @@ object RtlMangaReadingStrategy : ReadingOrderStrategy {
         row.sortedWith(compareByDescending<DetectedPanel> { it.bounds.right }.thenBy { it.bounds.top })
 
     override fun sortBubbleBand(band: List<DetectedBubble>): List<DetectedBubble> =
-        band.sortedByDescending { it.bounds.right }
+        band.sortedWith(compareByDescending<DetectedBubble> { it.bounds.right }.thenBy { it.bounds.top })
 }
 
 object ReadingOrderSorter {
 
-    private const val GUTTER_TOLERANCE = 0.01f   // 1% de la página
+    private const val GUTTER_TOLERANCE = 0.022f   // 2.2% tolerancia ante solapamiento menor de cajas YOLO
 
     /** Id reservado para la "viñeta" sintética que cubre toda la página (splash pages). */
     const val FULL_PAGE_PANEL_ID = 0
@@ -333,7 +333,12 @@ object ReadingOrderSorter {
         if (rows.size > 1) return rows.flatMap { xyCut(it, strategy, depth + 1) }
 
         val columns = splitByGaps(items, horizontalAxis = true)
-        if (columns.size > 1) {
+        // Solo usar orden por columnas cuando hay al menos una viñeta alta (p. ej. columna única)
+        // frente a varias apiladas; una grilla pareja siempre debe leerse por filas (LTR / RTL).
+        val hasColumnSpanningPanel = columns.size > 1 &&
+            columns.any { it.size == 1 } &&
+            columns.any { it.size >= 2 }
+        if (hasColumnSpanningPanel) {
             return strategy.orderColumns(columns).flatMap { xyCut(it, strategy, depth + 1) }
         }
         return sortPanelsByRows(items, strategy)
@@ -372,7 +377,10 @@ object ReadingOrderSorter {
 
         for (panel in byTop) {
             val matchingRow = rows.firstOrNull { row ->
-                row.any { existing -> verticalOverlapRatio(existing.bounds, panel.bounds) >= 0.35f }
+                val anchor = row.first()
+                verticalOverlapRatio(anchor.bounds, panel.bounds) >= 0.45f &&
+                    kotlin.math.abs(anchor.bounds.center.y - panel.bounds.center.y) <=
+                    min(anchor.bounds.height, panel.bounds.height) * 0.65f
             }
             if (matchingRow != null) {
                 matchingRow.add(panel)
@@ -382,7 +390,7 @@ object ReadingOrderSorter {
         }
 
         val sortedRows = rows.sortedBy { row ->
-            row.map { it.bounds.center.y }.average()
+            row.minOf { it.bounds.top }
         }
 
         return sortedRows.flatMap { row -> strategy.sortPanelRow(row) }
@@ -399,7 +407,8 @@ object ReadingOrderSorter {
 
         for (bubble in byTop) {
             val sameBand = bands.firstOrNull { band ->
-                band.any { existing -> verticalOverlapRatio(existing.bounds, bubble.bounds) >= 0.45f }
+                val anchor = band.first()
+                verticalOverlapRatio(anchor.bounds, bubble.bounds) >= 0.42f
             }
             if (sameBand != null) {
                 sameBand.add(bubble)
@@ -409,7 +418,7 @@ object ReadingOrderSorter {
         }
 
         val sortedBands = bands.sortedBy { band ->
-            band.map { it.bounds.top }.average()
+            band.minOf { it.bounds.top }
         }
 
         return sortedBands.flatMap { band -> strategy.sortBubbleBand(band) }

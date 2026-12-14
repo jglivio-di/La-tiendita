@@ -20,7 +20,7 @@ object GutterPanelSplitter {
         visualProfile: ComicVisualProfile,
         depth: Int = 0
     ): List<DetectedPanel> {
-        if (depth >= 2 || panels.isEmpty()) return panels
+        if (depth >= 1 || panels.isEmpty()) return panels
         val w = bitmap.width
         val h = bitmap.height
         if (w < 60 || h < 60) return panels
@@ -58,25 +58,25 @@ object GutterPanelSplitter {
         r: Rect,
         visualProfile: ComicVisualProfile
     ): List<Rect> {
-        // Primero intentar corte horizontal (separar filas apiladas como en 0:14 o 0:21)
-        if (r.height >= 0.19f) {
+        // Primero intentar corte horizontal solo si el panel es suficientemente alto para 2 filas reales
+        if (r.height >= 0.32f) {
             val hCut = findBestHorizontalGutter(bitmap, r, visualProfile)
             if (hCut != null) {
                 val topRect = Rect(r.left, r.top, r.right, hCut.first)
                 val botRect = Rect(r.left, hCut.second, r.right, r.bottom)
-                if (topRect.height >= 0.09f && botRect.height >= 0.09f) {
+                if (topRect.height >= 0.14f && botRect.height >= 0.14f) {
                     return listOf(topRect, botRect)
                 }
             }
         }
 
-        // Luego intentar corte vertical (separar paneles lado a lado como en 0:19 o 0:23)
-        if (r.width >= 0.28f) {
+        // Luego intentar corte vertical solo si el panel es suficientemente ancho para 2 columnas reales
+        if (r.width >= 0.42f) {
             val vCut = findBestVerticalGutter(bitmap, r, visualProfile)
             if (vCut != null) {
                 val leftRect = Rect(r.left, r.top, vCut.first, r.bottom)
                 val rightRect = Rect(vCut.second, r.top, r.right, r.bottom)
-                if (leftRect.width >= 0.14f && rightRect.width >= 0.14f) {
+                if (leftRect.width >= 0.20f && rightRect.width >= 0.20f) {
                     return listOf(leftRect, rightRect)
                 }
             }
@@ -84,6 +84,12 @@ object GutterPanelSplitter {
 
         return listOf(r)
     }
+
+    private fun isMatchingGutterPixel(luma: Float, sat: Int, profile: ComicVisualProfile): Boolean =
+        when (profile.gutterTheme) {
+            GutterTheme.WHITE_GUTTER -> luma >= 224f && sat <= 24
+            GutterTheme.DARK_BLEED -> (luma <= 36f && sat <= 24) || (luma >= 232f && sat <= 22)
+        }
 
     private fun findBestVerticalGutter(
         bitmap: Bitmap,
@@ -114,14 +120,14 @@ object GutterPanelSplitter {
                 val luma = 0.299f * Color.red(c) + 0.587f * Color.green(c) + 0.114f * Color.blue(c)
                 val sat = max(Color.red(c), max(Color.green(c), Color.blue(c))) -
                     min(Color.red(c), min(Color.green(c), Color.blue(c)))
-                val isGutterPixel = (luma >= 218f && sat <= 28) || (luma <= 42f && sat <= 28)
+                val isGutterPixel = isMatchingGutterPixel(luma, sat, profile)
                 if (isGutterPixel) uniformCount++
                 totalSamples++
                 y += stepY
             }
 
             val ratio = uniformCount.toFloat() / totalSamples.coerceAtLeast(1)
-            val isGutterCol = ratio >= 0.62f
+            val isGutterCol = ratio >= 0.86f
 
             if (isGutterCol) {
                 if (curStart == -1) curStart = x
@@ -175,14 +181,14 @@ object GutterPanelSplitter {
                 val luma = 0.299f * Color.red(c) + 0.587f * Color.green(c) + 0.114f * Color.blue(c)
                 val sat = max(Color.red(c), max(Color.green(c), Color.blue(c))) -
                     min(Color.red(c), min(Color.green(c), Color.blue(c)))
-                val isGutterPixel = (luma >= 218f && sat <= 28) || (luma <= 42f && sat <= 28)
+                val isGutterPixel = isMatchingGutterPixel(luma, sat, profile)
                 if (isGutterPixel) uniformCount++
                 totalSamples++
                 x += stepX
             }
 
             val ratio = uniformCount.toFloat() / totalSamples.coerceAtLeast(1)
-            val isGutterRow = ratio >= 0.62f
+            val isGutterRow = ratio >= 0.86f
 
             if (isGutterRow) {
                 if (curStart == -1) curStart = y

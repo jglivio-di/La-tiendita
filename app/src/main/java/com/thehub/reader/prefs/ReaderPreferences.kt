@@ -80,8 +80,18 @@ class ReaderPreferences(context: Context) {
         sp.edit().putInt(stepKey(comicId, pageCount), step.coerceAtLeast(0)).apply()
     }
 
+    fun savedDirection(comicId: String): com.thehub.reader.model.ReadingDirection? {
+        val raw = sp.getString(directionKey(comicId), null) ?: return null
+        return runCatching { com.thehub.reader.model.ReadingDirection.valueOf(raw) }.getOrNull()
+    }
+
+    fun saveDirection(comicId: String, direction: com.thehub.reader.model.ReadingDirection) {
+        sp.edit().putString(directionKey(comicId), direction.name).apply()
+    }
+
     private fun positionKey(comicId: String, pageCount: Int) = "pos_${comicId.hashCode()}_$pageCount"
     private fun stepKey(comicId: String, pageCount: Int) = "step_${comicId.hashCode()}_$pageCount"
+    private fun directionKey(comicId: String) = "dir_${comicId.hashCode()}"
 
     private companion object {
         const val KEY_REDUCE_MOTION = "reduce_motion"

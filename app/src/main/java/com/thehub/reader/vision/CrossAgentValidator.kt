@@ -119,8 +119,8 @@ object CrossAgentValidator {
             val isHeaderNoise = r.top < 0.08f && r.height < 0.11f && sp.confidence < 0.78f
             if (isHeaderNoise) return@filter false
 
-            // Permitir paneles silenciosos legítimos (como los primeros planos sin texto)
-            sp.confidence >= 0.38f && area >= 0.015f
+            // Permitir paneles silenciosos legítimos evitando fragmentos chicos con baja confianza
+            sp.confidence >= 0.48f && area >= 0.035f
         }
     }
 
