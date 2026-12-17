@@ -1,6 +1,7 @@
 package com.thehub.reader.vision
 
 import android.graphics.Bitmap
+import android.graphics.Color as AndroidColor
 import android.util.Log
 import android.graphics.RectF
 import androidx.compose.ui.geometry.Rect
@@ -376,7 +377,31 @@ object BubbleContourExtractor {
         rayCount: Int = 64,
         visualProfile: ComicVisualProfile = ComicVisualProfile.DEFAULT
     ): ContourResult = try {
-        extractOrganicContourUnsafe(bitmap, normalizedBox, rayCount, visualProfile)
+        val primary = extractOrganicContourUnsafe(bitmap, normalizedBox, rayCount, visualProfile, seedRank = 0)
+        if (!primary.usedFallback) {
+            primary
+        } else {
+            // Globos de fondo no blanco (amarillo, naranja, celeste, oscuro...): el umbral de brillo falla.
+            // Se prueban hasta 3 colores dominantes del centro como "color del globo" y se conserva la
+            // mayor región válida. El método por brillo no se toca: esto solo corre cuando ya había fallado.
+            var best: ContourResult? = null
+            var bestArea = 0f
+            for (rank in 1..3) {
+                val candidate = try {
+                    extractOrganicContourUnsafe(bitmap, normalizedBox, rayCount, visualProfile, seedRank = rank)
+                } catch (e: Exception) {
+                    continue
+                }
+                if (!candidate.usedFallback) {
+                    val area = polygonArea(candidate.polygon)
+                    if (area > bestArea) {
+                        best = candidate
+                        bestArea = area
+                    }
+                }
+            }
+            best ?: primary
+        }
     } catch (t: Throwable) {
         // Recorte fuera de rango, falta de memoria, etc.: el globo se conserva con su elipse de respaldo.
         ContourResult(normalizedBox.toFallbackEllipse(rayCount), usedFallback = true)
@@ -386,7 +411,8 @@ object BubbleContourExtractor {
         bitmap: Bitmap,
         normalizedBox: Rect,
         rayCount: Int,
-        visualProfile: ComicVisualProfile
+        visualProfile: ComicVisualProfile,
+        seedRank: Int
     ): ContourResult {
         val fallback = ContourResult(normalizedBox.toFallbackEllipse(rayCount), usedFallback = true)
         val bw = bitmap.width
@@ -642,7 +668,7 @@ object BubbleContourExtractor {
         val cy0 = (sh * 0.28f).toInt(); val cy1 = (sh * 0.72f).toInt()
         val total = (cx1 - cx0) * (cy1 - cy0)
         if (total <= 0) return null
-        fun key(c: Int) = ((android.graphics.Color.red(c) shr 4) shl 8) or ((android.graphics.Color.green(c) shr 4) shl 4) or (android.graphics.Color.blue(c) shr 4)
+        fun key(c: Int) = ((AndroidColor.red(c) shr 4) shl 8) or ((AndroidColor.green(c) shr 4) shl 4) or (AndroidColor.blue(c) shr 4)
 
         val hist = IntArray(4096)
         for (y in cy0 until cy1) for (x in cx0 until cx1) hist[key(px[y * sw + x])]++
@@ -660,7 +686,7 @@ object BubbleContourExtractor {
         var sr = 0L; var sg = 0L; var sb = 0L; var cnt = 0
         for (y in cy0 until cy1) for (x in cx0 until cx1) {
             val c = px[y * sw + x]
-            if (key(c) == bin) { sr += android.graphics.Color.red(c); sg += android.graphics.Color.green(c); sb += android.graphics.Color.blue(c); cnt++ }
+            if (key(c) == bin) { sr += AndroidColor.red(c); sg += AndroidColor.green(c); sb += AndroidColor.blue(c); cnt++ }
         }
         if (cnt == 0) return null
         val r0 = sr.toFloat() / cnt; val g0 = sg.toFloat() / cnt; val b0 = sb.toFloat() / cnt
@@ -670,7 +696,7 @@ object BubbleContourExtractor {
         var nn = 0
         for (y in cy0 until cy1) for (x in cx0 until cx1) {
             val c = px[y * sw + x]
-            val dr = android.graphics.Color.red(c) - r0; val dg = android.graphics.Color.green(c) - g0; val db = android.graphics.Color.blue(c) - b0
+            val dr = AndroidColor.red(c) - r0; val dg = AndroidColor.green(c) - g0; val db = AndroidColor.blue(c) - b0
             val d = kotlin.math.sqrt(dr * dr + dg * dg + db * db)
             if (d < 60f) near[nn++] = d
         }
@@ -679,7 +705,7 @@ object BubbleContourExtractor {
         val tol2 = tol * tol
         return BooleanArray(sw * sh) { i ->
             val c = px[i]
-            val dr = android.graphics.Color.red(c) - r0; val dg = android.graphics.Color.green(c) - g0; val db = android.graphics.Color.blue(c) - b0
+            val dr = AndroidColor.red(c) - r0; val dg = AndroidColor.green(c) - g0; val db = AndroidColor.blue(c) - b0
             dr * dr + dg * dg + db * db <= tol2
         }
     }
